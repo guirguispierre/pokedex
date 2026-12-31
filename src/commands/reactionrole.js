@@ -150,6 +150,7 @@ async function changeReactionRole(reaction, user, action) {
   const role = await message.guild.roles.fetch(roleId, { force: true });
   if (!isCommunityRole(message.guild, role)) return;
   const member = await message.guild.members.fetch(user.id);
+  if (member.user?.bot) return;
   await member.roles[action](role);
 }
 

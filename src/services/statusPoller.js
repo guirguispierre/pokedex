@@ -11,6 +11,7 @@ const {
 const ERR_UNKNOWN_MESSAGE = 10008;
 const ERR_UNKNOWN_CHANNEL = 10003;
 const ERR_MISSING_PERMS = 50013;
+const pendingTicks = new WeakMap();
 
 function createPoller({ guild, fetcher, store, config, logger = console }) {
   let cronTask = null;
@@ -46,12 +47,14 @@ function createPoller({ guild, fetcher, store, config, logger = console }) {
     const pageUrl = statusPageUrl();
 
     const { embed, row } = buildSummaryEmbed(nextSnap, { statusPageUrl: pageUrl });
+    const payload = { embeds: [embed], components: [row] };
     let pinnedMessageId = guildRecord.pinnedMessageId;
+    let summary;
 
     if (pinnedMessageId) {
       try {
         const msg = await channel.messages.fetch(pinnedMessageId);
-        await msg.edit({ embeds: [embed], components: [row] });
+        summary = await msg.edit(payload);
       } catch (err) {
         if (err?.code === ERR_UNKNOWN_MESSAGE) {
           logger.info(`[status] pinned msg ${pinnedMessageId} gone for guild ${guild.id}; creating new`);
@@ -67,13 +70,17 @@ function createPoller({ guild, fetcher, store, config, logger = console }) {
 
     if (!pinnedMessageId) {
       try {
-        const msg = await channel.send({ embeds: [embed], components: [row] });
-        try { await msg.pin(); } catch (e) { logger.warn(`[status] could not pin: ${e?.message}`); }
-        pinnedMessageId = msg.id;
+        summary = await channel.send(payload);
+        pinnedMessageId = summary.id;
       } catch (err) {
         logger.warn(`[status] failed to create pinned message: ${err?.message}`);
         return;
       }
+    }
+
+    // Keep the message ID even if pinning fails. The next edit returns its current pin state.
+    if (summary && !summary.pinned) {
+      try { await summary.pin(); } catch (err) { logger.warn(`[status] could not pin: ${err?.message}`); }
     }
 
     for (const t of d.componentTransitions) {
@@ -121,7 +128,15 @@ function createPoller({ guild, fetcher, store, config, logger = console }) {
     });
   }
 
-  async function runTick() {
+  // Manual checks and cron use separate pollers but must not post duplicate summaries.
+  function runTick() {
+    if (!pendingTicks.has(guild)) {
+      pendingTicks.set(guild, poll().finally(() => pendingTicks.delete(guild)));
+    }
+    return pendingTicks.get(guild);
+  }
+
+  async function poll() {
     const record = await store.get(guild.id);
     if (!record?.enabled) return null;
     const summary = await fetchOnce();
@@ -145,7 +160,8 @@ function createPoller({ guild, fetcher, store, config, logger = console }) {
     if (cronTask) return;
     const expr = config.getConfig('status_poll_cron') || '*/2 * * * *';
     cronTask = cron.schedule(expr, () => {
-      runTick().catch(err => logger.error(`[status] tick error: ${err?.message}`));
+      if (!config.getConfig('status_enabled')) return;
+      return runTick().catch(err => logger.error(`[status] tick error: ${err?.message}`));
     });
     logger.info(`[status] poller started with cron "${expr}"`);
   }

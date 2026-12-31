@@ -157,13 +157,13 @@ async function handleSetup(interaction) {
   const required = [
     PermissionFlagsBits.ViewChannel,
     PermissionFlagsBits.SendMessages,
-    PermissionFlagsBits.ManageMessages,
+    PermissionFlagsBits.ReadMessageHistory,
+    PermissionFlagsBits.PinMessages,
     PermissionFlagsBits.EmbedLinks,
   ];
-  const missing = required.filter(p => !channel.permissionsFor(me).has(p));
-  if (missing.length > 0) {
+  if (!channel.permissionsFor(me)?.has(required)) {
     return interaction.editReply({
-      content: `I'm missing permissions in ${channel}: need **View Channel**, **Send Messages**, **Manage Messages**, and **Embed Links**.`,
+      content: `I need **View Channel**, **Send Messages**, **Read Message History**, **Pin Messages**, and **Embed Links** in ${channel}.`,
     });
   }
 

@@ -228,6 +228,15 @@ async function executeScrape(interaction) {
 
 // --- LIST ---
 
+function recipePageUrl() {
+  const base = process.env.DASHBOARD_URL;
+  if (!base || !URL.canParse(base)) return null;
+  const { origin, pathname, protocol } = new URL(base);
+  if (protocol !== 'https:' && protocol !== 'http:') return null;
+  const path = pathname.replace(/\/+$/, '');
+  return origin + (path.endsWith('/recipes') ? path : `${path}/recipes`);
+}
+
 async function executeList(interaction) {
   await interaction.deferReply({ ephemeral: true });
 
@@ -236,7 +245,7 @@ async function executeList(interaction) {
     return interaction.editReply('No approved recipes yet! Use `/recipes scrape` to import from #show-and-tell, then approve them.');
   }
 
-  const dashboardUrl = process.env.DASHBOARD_URL;
+  const pageUrl = recipePageUrl();
   const lines = recipes.slice(0, 20).map((r, i) => {
     const shares = r.shareCount > 1 ? ` (${r.shareCount} shares)` : '';
     const src = r.source ? ` \`${r.source}\`` : '';
@@ -249,7 +258,7 @@ async function executeList(interaction) {
     .setDescription(lines.join('\n'))
     .setFooter({ text: `${recipes.length} approved recipes` })
     .setTimestamp();
-  if (dashboardUrl) embed.addFields({ name: 'Full Collection', value: `[View all recipes on the web](${dashboardUrl}/recipes)` });
+  if (pageUrl) embed.addFields({ name: 'Full Collection', value: `[View all recipes on the web](${pageUrl})` });
 
   return interaction.editReply({ embeds: [embed] });
 }
@@ -432,7 +441,7 @@ async function executeGrab(interaction) {
   }
 
   const statusText = autoApprove ? 'approved' : 'pending review';
-  const dashboardUrl = process.env.DASHBOARD_URL;
+  const pageUrl = recipePageUrl();
   const truncationNote = truncated
     ? `\n_(limited to ${MAX_URLS_PER_GRAB} new recipes — run again to process the rest)_`
     : '';
@@ -457,8 +466,8 @@ async function executeGrab(interaction) {
     embed.addFields({ name: `Recipes (${statusText})`, value: lines.join('\n').slice(0, 1024) });
   }
 
-  if (autoApprove && dashboardUrl) {
-    embed.addFields({ name: 'Recipe Page', value: `[View on website](${dashboardUrl})` });
+  if (autoApprove && pageUrl) {
+    embed.addFields({ name: 'Recipe Page', value: `[View on website](${pageUrl})` });
   }
 
   return interaction.editReply({ embeds: [embed] });

@@ -103,6 +103,36 @@ test('thread grab credits the first author, skips bot and repeated starter, and 
   assert.equal(saved[50].messageId, 'm50');
 });
 
+test('list and auto-approved grab link to the same recipe page for base and collection URLs', async t => {
+  const previous = process.env.DASHBOARD_URL;
+  t.after(() => {
+    if (previous === undefined) delete process.env.DASHBOARD_URL;
+    else process.env.DASHBOARD_URL = previous;
+  });
+  withApiKey(t, '');
+  const url = 'https://poke.com/r/demo';
+  t.mock.method(firestore, 'getApprovedRecipes', async () => [{ url, status: 'approved' }]);
+  t.mock.method(firestore, 'getAllRecipes', async () => []);
+  t.mock.method(firestore, 'saveRecipe', async () => ({ id: 'demo' }));
+  const channel = {
+    ...fakeChannel(), ...publicChannel(ChannelType.PublicThread), isThread: () => true,
+    fetchStarterMessage: async () => fakeMessage({ content: url }),
+  };
+  for (const base of ['https://example.org', 'https://example.org/community']) {
+    for (const suffix of ['', '/', '/recipes', '/recipes/']) {
+      process.env.DASHBOARD_URL = base + suffix;
+      for (const sub of ['list', 'grab']) {
+        const result = await recipes.execute({
+          ...interaction({ moderator: true }), channel,
+          options: { getSubcommand: () => sub, getBoolean: () => true },
+        });
+        const fields = result.embeds[0].data.fields;
+        assert.ok(fields.some(field => field.value.endsWith(`](${base}/recipes)`)), `${sub} with ${base}${suffix}`);
+      }
+    }
+  }
+});
+
 test('forum scraping skips known codes, merges forum tags, and treats existing Firestore writes as duplicates', async t => {
   withApiKey(t, '');
   t.mock.method(firestore, 'getAllRecipes', async () => [{ url: 'https://poke.com/r/A', referCode: 'A' }]);

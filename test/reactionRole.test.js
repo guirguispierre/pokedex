@@ -104,3 +104,17 @@ test('a menu has no effect in a different guild or channel', async t => {
   await handleReactionRoleRemove(reaction, user);
   assert.equal(guild.roles.fetch.mock.callCount(), 1);
 });
+
+test('uncached reaction removals use the member record and skip bot accounts', async t => {
+  const { interaction, reaction, guild, changes } = fixture(t);
+  await execute(interaction);
+  const partialUser = { id: 'uncached', partial: true };
+  const member = { user: { bot: true }, roles: changes };
+  guild.members.fetch.mock.mockImplementation(async () => member);
+  await handleReactionRoleRemove(reaction, partialUser);
+  assert.equal(changes.remove.mock.callCount(), 0);
+  member.user.bot = false;
+  await handleReactionRoleRemove(reaction, partialUser);
+  assert.equal(changes.remove.mock.callCount(), 1);
+  assert.deepEqual(guild.members.fetch.mock.calls[0].arguments, ['uncached']);
+});

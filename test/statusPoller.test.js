@@ -78,6 +78,50 @@ function makeFakeStore(initial = {}) {
 }
 
 describe('statusPoller.runTick', () => {
+  test('a failed pin or manual unpin retries the same summary without duplicates', async () => {
+    const message = {
+      id: 'summary', pinned: false, edit: fn(async () => message),
+      pin: fn(async () => {
+        if (message.pin.calls.length === 1) throw new Error('Pin failed');
+        message.pinned = true;
+      }),
+    };
+    const channel = makeFakeChannel({ send: fn(async () => message), messages: { fetch: fn(async () => message) } });
+    const guild = makeGuild({ fetchChannel: async () => channel });
+    const store = makeFakeStore({ g1: { enabled: true, channelId: 'ch1' } });
+    const fetcher = { fetchSummary: fn(async () => fixture('all-operational.json')) };
+    const deps = { guild, store, fetcher, config: { getConfig: fn() }, logger: { warn: fn() } };
+    const poller = createPoller(deps);
+    await Promise.all([poller.runTick(), createPoller(deps).runTick()]);
+    assert.equal((await store.get('g1')).pinnedMessageId, message.id);
+    assert.equal(message.pin.calls.length, 1);
+    await poller.runTick();
+    await poller.runTick();
+    assert.equal(message.pin.calls.length, 2);
+    message.pinned = false;
+    await poller.runTick();
+    assert.equal(message.pin.calls.length, 3);
+    assert.equal(channel.send.calls.length, 1);
+  });
+
+  test('scheduled ticks honor live status_enabled changes before reading storage', async t => {
+    const schedule = t.mock.method(require('node-cron'), 'schedule', () => ({ stop: fn() }));
+    let enabled = true;
+    const store = { get: fn(async () => null) };
+    const config = { getConfig: key => key === 'status_enabled' ? enabled : undefined };
+    const poller = createPoller({ guild: { id: 'g1' }, store, config, logger: { info: fn() } });
+    poller.start();
+    const tick = schedule.mock.calls[0].arguments[1];
+    await tick();
+    enabled = false;
+    await tick();
+    assert.equal(store.get.calls.length, 1);
+    enabled = true;
+    await tick();
+    assert.equal(store.get.calls.length, 2);
+    poller.stop();
+  });
+
   test('ignores status records for other servers before fetching any data', async () => {
     const guild = makeGuild({ fetchChannel: fn() });
     const store = makeFakeStore({ g2: { enabled: true, channelId: 'other' } });
@@ -237,4 +281,37 @@ describe('statusPoller.runTick', () => {
     assert.equal(channel.send.calls.length, 0);
     assert.ok(warn.calls.length > 0);
   });
+});
+
+test('/status setup requires pin and history permissions, with no Manage Messages requirement', async t => {
+  const { PermissionsBitField } = require('discord.js');
+  const { execute } = require('../src/commands/status');
+  t.mock.method(require('../src/config/config'), 'getConfig', key => key === 'status_enabled' || undefined);
+  const doc = { set: fn(), get: async () => ({ exists: false }) };
+  t.mock.getter(require('firebase-admin'), 'firestore', () => () => ({ collection: () => ({ doc: () => doc }) }));
+  const fetch = t.mock.method(globalThis, 'fetch', async () => ({ ok: true, json: async () => fixture('all-operational.json') }));
+  const perms = new PermissionsBitField(['ViewChannel', 'SendMessages', 'EmbedLinks', 'ManageMessages']);
+  const channel = makeFakeChannel({ permissionsFor: () => perms });
+  const input = {
+    guildId: 'g1', guild: { id: 'g1', members: {} }, user: { id: 'admin' },
+    member: { permissions: new PermissionsBitField('ManageChannels') },
+    options: { getSubcommand: () => 'setup', getChannel: () => channel, getRole: () => null },
+    deferReply: fn(), editReply: fn(),
+  };
+  for (const permission of ['ReadMessageHistory', 'PinMessages']) {
+    perms.add(permission);
+    await execute(input);
+    assert.match(input.editReply.calls.at(-1)[0].content, /Pin Messages/);
+    perms.remove(permission);
+  }
+  assert.equal(doc.set.calls.length, 0);
+  perms.remove('ManageMessages').add('ReadMessageHistory', 'PinMessages');
+  await execute(input);
+  assert.equal(doc.set.calls.length, 1);
+
+  // Manual checks still fetch a live report without a saved schedule.
+  input.options = { getSubcommand: () => 'check', getString: () => 'private' };
+  await execute(input);
+  assert.equal(fetch.mock.callCount(), 1);
+  assert.equal(input.editReply.calls.at(-1)[0].embeds.length, 1);
 });

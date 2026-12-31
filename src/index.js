@@ -36,7 +36,7 @@ const client = new Client({
     GatewayIntentBits.GuildMembers,
   ],
   allowedMentions: { parse: [], repliedUser: false },
-  partials: [Partials.Message, Partials.Reaction],
+  partials: [Partials.Message, Partials.Reaction, Partials.User],
 });
 
 installShutdown(client);
@@ -89,26 +89,17 @@ client.once('clientReady', async () => {
     console.log('[triage] disabled (POKEDEX_DISABLE_TRIAGE=true)');
   }
 
+  // The scheduled callback checks status_enabled on each tick, including after /config changes.
+  await runFirebaseFeature('starting status poller', () => {
+    const admin = require('firebase-admin');
+    createStatusPoller({
+      guild,
+      fetcher: createFetcher({ timeoutMs: config.getConfig('status_fetch_timeout_ms') || 10000 }),
+      store: createStatusStore(admin.firestore()),
+      config,
+    }).start();
+  });
   await runFirebaseFeature('resuming raffles', () => commandMap.get('raffle').resumeActiveRaffles(guild));
-
-  if (firestore.isEnabled() && config.getConfig('status_enabled')) {
-    try {
-      const admin = require('firebase-admin');
-      const statusStore = createStatusStore(admin.firestore());
-      const statusFetcher = createFetcher({
-        timeoutMs: config.getConfig('status_fetch_timeout_ms') || 10000,
-      });
-      const statusPoller = createStatusPoller({
-        guild,
-        fetcher: statusFetcher,
-        store: statusStore,
-        config,
-      });
-      statusPoller.start();
-    } catch (err) {
-      console.error('[status] failed to start poller:', err);
-    }
-  }
 });
 
 // Handle @mentions, thread follow-ups, and webhook pending messages
@@ -176,9 +167,8 @@ onGuild('messageReactionAdd', async (reaction, user) => {
   await runFirebaseFeature('reaction role add', () => commandMap.get('reactionrole').handleReactionRoleAdd(reaction, user));
 });
 
-// Reaction role removal
+// The gateway supplies the IDs and emoji even after the last reaction is removed.
 onGuild('messageReactionRemove', async (reaction, user) => {
-  if (reaction.partial) await reaction.fetch().catch(() => {});
   await runFirebaseFeature('reaction role remove', () => commandMap.get('reactionrole').handleReactionRoleRemove(reaction, user));
 });
 
