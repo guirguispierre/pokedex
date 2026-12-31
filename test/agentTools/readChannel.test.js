@@ -1,71 +1,50 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
+const { ChannelType, PermissionFlagsBits } = require('discord.js');
 const { readChannel } = require('../../src/services/agentTools/readChannel');
-const { fakeChannel, fakeGuild, fakeMessage } = require('../helpers/mocks');
+const { fakeMessage } = require('../helpers/mocks');
+const { reportContext } = require('../helpers/reportContext');
 
-test('returns empty when channelId missing from ctx', async () => {
-  const out = await readChannel({}, { guild: fakeGuild(), channelId: null });
-  assert.deepEqual(out, []);
+test('returns no history without a verified, publicly readable report channel', async t => {
+  const ctx = reportContext();
+  const fetch = t.mock.method(ctx.channel.messages, 'fetch');
+  for (const scope of [{}, { channelId: null }, { reporterId: null }, { guild: null }]) {
+    const candidate = Object.keys(scope).length ? { ...ctx, ...scope } : {};
+    assert.deepEqual(await readChannel({}, candidate), []);
+  }
+  for (const change of [
+    { type: ChannelType.PrivateThread }, { type: ChannelType.DM }, { guildId: 'elsewhere' },
+    { viewable: false }, { nsfw: true }, { permissionsFor: () => null },
+    { permissionsFor: subject => ({ has: () => subject !== ctx.guild.roles.everyone }) },
+    { permissionsFor: subject => ({ has: flag => subject !== ctx.reporterId || flag !== PermissionFlagsBits.ReadMessageHistory }) },
+  ]) {
+    assert.deepEqual(await readChannel({}, { ...ctx, channel: { ...ctx.channel, ...change } }), []);
+  }
+  assert.equal(fetch.mock.callCount(), 0);
 });
 
-test('reads last N messages from ctx channel', async () => {
-  const messages = [
-    fakeMessage({ id: 'm1', content: 'hello', authorUsername: 'alice' }),
-    fakeMessage({ id: 'm2', content: 'world', authorUsername: 'bob' }),
-  ];
-  const channel = fakeChannel({ id: 'c1', messages });
-  const guild = fakeGuild({ channels: [channel] });
-
-  const out = await readChannel({ limit: 20 }, { guild, channelId: 'c1' });
-  assert.equal(out.length, 2);
-  assert.equal(out[0].content, 'hello');
-  assert.equal(out[0].author, 'alice');
-});
-
-test('ignores channelId passed in args (uses ctx.channelId only)', async () => {
-  const messages = [fakeMessage({ id: 'm1', content: 'from allowed chan' })];
-  const channel = fakeChannel({ id: 'allowed', messages });
-  const guild = fakeGuild({ channels: [channel] });
-
-  // Agent tries to redirect tool at a different channel via args
-  const out = await readChannel(
-    { limit: 5, channelId: 'attacker' },
-    { guild, channelId: 'allowed' }
-  );
+test('only returns reporter content in the trusted channel, without names, IDs or file URLs', async t => {
+  const ctx = reportContext({ messages: [
+    fakeMessage({ id: 'm1', content: 'hello', authorUsername: 'alice', attachments: [{ url: 'file', contentType: 'image/png' }] }),
+    fakeMessage({ id: 'm2', content: 'hidden' }),
+    fakeMessage({ id: 'm3', content: 'bystander', authorId: 'other' }),
+    fakeMessage({ id: 'm4', content: 'bot', isBot: true }),
+    { ...fakeMessage({ id: 'm5', content: 'webhook' }), webhookId: 'hook' },
+    { ...fakeMessage({ id: 'm6', content: 'wrong room' }), channelId: 'other' },
+  ] });
+  ctx.messageId = 'report';
+  ctx.excludedMessageIds = ['m2'];
+  const fetch = t.mock.method(ctx.channel.messages, 'fetch');
+  const out = await readChannel({ channelId: 'other', reporterId: 'other' }, ctx);
+  assert.deepEqual(fetch.mock.calls[0].arguments, [{ limit: 20, before: 'report' }]);
   assert.equal(out.length, 1);
-  assert.equal(out[0].content, 'from allowed chan');
+  assert.deepEqual(out[0], { content: 'hello', createdAt: out[0].createdAt, hasImage: true });
+  assert.deepEqual(await readChannel({}, { ...ctx, excludeModeUserIds: ['u1'] }), []);
 });
 
-test('truncates message content to 500 chars', async () => {
-  const long = 'a'.repeat(1000);
-  const messages = [fakeMessage({ id: 'm1', content: long })];
-  const channel = fakeChannel({ id: 'c1', messages });
-  const guild = fakeGuild({ channels: [channel] });
-
-  const out = await readChannel({}, { guild, channelId: 'c1' });
+test('caps fetched history at 50 messages and content at 500 characters', async () => {
+  const messages = Array.from({ length: 100 }, (_, i) => fakeMessage({ id: String(i), content: 'a'.repeat(1000) }));
+  const out = await readChannel({ limit: 1000 }, reportContext({ messages }));
+  assert.equal(out.length, 50);
   assert.equal(out[0].content.length, 500);
-});
-
-test('caps limit at 50 even if agent asks for more', async () => {
-  const many = Array.from({ length: 100 }, (_, i) => fakeMessage({ id: `m${i}`, content: `msg${i}` }));
-  const channel = fakeChannel({ id: 'c1', messages: many });
-  const guild = fakeGuild({ channels: [channel] });
-
-  const out = await readChannel({ limit: 1000 }, { guild, channelId: 'c1' });
-  assert.equal(out.length, 50, 'limit must be exactly 50, not less');
-});
-
-test('filters out messages from bots', async () => {
-  const messages = [
-    fakeMessage({ id: 'm1', content: 'human message', authorUsername: 'alice', isBot: false }),
-    fakeMessage({ id: 'm2', content: 'bot reply', authorUsername: 'pokedex', isBot: true }),
-    fakeMessage({ id: 'm3', content: 'another human', authorUsername: 'bob', isBot: false }),
-  ];
-  const channel = fakeChannel({ id: 'c1', messages });
-  const guild = fakeGuild({ channels: [channel] });
-
-  const out = await readChannel({}, { guild, channelId: 'c1' });
-  assert.equal(out.length, 2);
-  assert.equal(out[0].content, 'human message');
-  assert.equal(out[1].content, 'another human');
 });

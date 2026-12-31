@@ -4,8 +4,6 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Pokedex — Community Recipes</title>
-  <link rel="preconnect" href="https://fonts.googleapis.com">
-  <link href="https://fonts.googleapis.com/css2?family=Outfit:wght@300;400;500;600;700&family=Fira+Code:wght@400;500&display=swap" rel="stylesheet">
   <style>
     :root {
       --gold: #f0c840;
@@ -33,7 +31,7 @@
     html { scroll-behavior: smooth; }
 
     body {
-      font-family: 'Outfit', sans-serif;
+      font-family: system-ui, sans-serif;
       background: var(--bg);
       color: var(--text);
       min-height: 100vh;
@@ -109,20 +107,6 @@
       margin-top: 0.25rem;
     }
 
-    .header-right {
-      display: flex;
-      align-items: center;
-      gap: 0.75rem;
-    }
-
-    .back-link {
-      color: var(--text-dim);
-      text-decoration: none;
-      font-size: 0.9rem;
-      transition: color 0.2s;
-    }
-    .back-link:hover { color: var(--gold); }
-
     /* === STATS BAR === */
     .stats-bar {
       display: flex;
@@ -168,28 +152,13 @@
       border-radius: var(--radius-sm);
       background: var(--glass);
       color: var(--text);
-      font-family: 'Outfit', sans-serif;
+      font-family: system-ui, sans-serif;
       font-size: 0.95rem;
       outline: none;
       transition: border-color 0.2s;
     }
     .search-box::placeholder { color: var(--text-muted); }
     .search-box:focus { border-color: var(--gold); }
-
-    .filter-btn {
-      padding: 0.6rem 1rem;
-      border: 1px solid var(--glass-border);
-      border-radius: var(--radius-sm);
-      background: var(--glass);
-      color: var(--text-dim);
-      font-family: 'Outfit', sans-serif;
-      font-size: 0.85rem;
-      cursor: pointer;
-      transition: all 0.2s;
-      white-space: nowrap;
-    }
-    .filter-btn:hover { background: var(--glass-hover); color: var(--text); border-color: rgba(255,255,255,0.1); }
-    .filter-btn.active { background: var(--gold-glow); color: var(--gold); border-color: var(--gold-soft); }
 
     .tag-filters {
       display: flex;
@@ -199,6 +168,7 @@
     }
 
     .tag-chip {
+      overflow-wrap: anywhere;
       padding: 0.35rem 0.75rem;
       border-radius: 20px;
       font-size: 0.78rem;
@@ -281,11 +251,6 @@
       color: var(--text-dim);
     }
 
-    .recipe-card .author {
-      font-size: 0.8rem;
-      color: var(--text-muted);
-    }
-
     .recipe-card .tags {
       display: flex;
       gap: 0.35rem;
@@ -307,7 +272,7 @@
     }
 
     .recipe-card .refer-code code {
-      font-family: 'Fira Code', monospace;
+      font-family: ui-monospace, monospace;
       font-size: 0.78rem;
       padding: 0.2rem 0.5rem;
       border-radius: 4px;
@@ -369,7 +334,9 @@
       .container { padding: 1rem; }
       .header h1 { font-size: 1.5rem; }
       .recipe-grid { grid-template-columns: 1fr; }
-      .stat-card { min-width: 100px; padding: 0.75rem 1rem; }
+      .stats-bar { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .stat-card { min-width: 0; padding: 0.75rem 0.5rem; }
+      .stat-card .label { overflow-wrap: anywhere; }
       .stat-card .number { font-size: 1.4rem; }
     }
   </style>
@@ -386,9 +353,6 @@
       <div>
         <h1>Community Recipes</h1>
         <div class="subtitle">Shared by the community in #show-and-tell</div>
-      </div>
-      <div class="header-right">
-        <a href="/" class="back-link">&larr; Issue Dashboard</a>
       </div>
     </div>
 
@@ -425,132 +389,74 @@
     </div>
   </div>
 
-  <script>
+  <script type="module">
+    import { escapeHtml, fetchJson, webUrl } from '/dashboard.mjs';
+
     let allRecipes = [];
-    let activeTag = null;
-    let activeSource = null;
+    let activeChip = null;
+    const search = document.getElementById('search');
 
     async function loadRecipes() {
       try {
-        const res = await fetch('/api/recipes?limit=500');
-        const data = await res.json();
-        allRecipes = data.recipes || [];
-        updateStats();
-        buildTagFilters();
+        const data = await fetchJson('/api/recipes?limit=500');
+        allRecipes = data.recipes;
+        document.getElementById('stat-contributors').textContent = data.contributorCount;
+        buildFilters();
         renderRecipes();
+        search.addEventListener('input', renderRecipes);
       } catch (err) {
         document.getElementById('content').innerHTML = `
           <div class="empty-state">
             <h2>Failed to load recipes</h2>
-            <p>${err.message}</p>
+            <p>${escapeHtml(err.message)}</p>
           </div>`;
       }
     }
 
-    function updateStats() {
+    function buildFilters() {
+      const tags = new Map();
+      const sources = new Map();
+      for (const recipe of allRecipes) {
+        if (recipe.source) sources.set(recipe.source, (sources.get(recipe.source) || 0) + 1);
+        for (const tag of new Set(recipe.tags || [])) tags.set(tag, (tags.get(tag) || 0) + 1);
+      }
       document.getElementById('stat-total').textContent = allRecipes.length;
-
-      const sources = new Set(allRecipes.map(r => r.source).filter(Boolean));
       document.getElementById('stat-sources').textContent = sources.size;
-
-      const contributors = new Set();
-      allRecipes.forEach(r => (r.sharedBy || []).forEach(s => contributors.add(s.name)));
-      document.getElementById('stat-contributors').textContent = contributors.size;
-
-      const tags = new Set();
-      allRecipes.forEach(r => (r.tags || []).forEach(t => tags.add(t)));
       document.getElementById('stat-tags').textContent = tags.size;
-    }
-
-    function buildTagFilters() {
-      const tagCounts = {};
-      allRecipes.forEach(r => (r.tags || []).forEach(t => {
-        tagCounts[t] = (tagCounts[t] || 0) + 1;
-      }));
-
-      // Also add source filters
-      const sourceCounts = {};
-      allRecipes.forEach(r => {
-        if (r.source) sourceCounts[r.source] = (sourceCounts[r.source] || 0) + 1;
-      });
 
       const container = document.getElementById('tag-filters');
-      container.innerHTML = '';
-
-      // Source chips
-      Object.entries(sourceCounts)
-        .sort((a, b) => b[1] - a[1])
-        .slice(0, 10)
-        .forEach(([source, count]) => {
-          const chip = document.createElement('div');
-          chip.className = 'tag-chip';
-          chip.textContent = `${source} (${count})`;
-          chip.dataset.source = source;
-          chip.addEventListener('click', () => toggleSource(source, chip));
-          container.appendChild(chip);
-        });
-
-      // Tag chips
-      Object.entries(tagCounts)
-        .sort((a, b) => b[1] - a[1])
-        .slice(0, 15)
-        .forEach(([tag, count]) => {
-          const chip = document.createElement('div');
-          chip.className = 'tag-chip';
-          chip.textContent = `#${tag} (${count})`;
-          chip.dataset.tag = tag;
-          chip.addEventListener('click', () => toggleTag(tag, chip));
-          container.appendChild(chip);
-        });
+      container.replaceChildren();
+      addChips(container, 'source', sources, 10);
+      addChips(container, 'tag', tags, 15);
     }
 
-    function toggleTag(tag, chip) {
-      if (activeTag === tag) {
-        activeTag = null;
-        chip.classList.remove('active');
-      } else {
-        activeTag = tag;
-        activeSource = null;
-        document.querySelectorAll('.tag-chip').forEach(c => c.classList.remove('active'));
-        chip.classList.add('active');
+    function addChips(container, type, counts, limit) {
+      const top = [...counts].sort((a, b) => b[1] - a[1]).slice(0, limit);
+      for (const [value, count] of top) {
+        const chip = document.createElement('div');
+        chip.className = 'tag-chip';
+        chip.textContent = `${type === 'tag' ? '#' : ''}${value} (${count})`;
+        chip.dataset[type] = value;
+        chip.addEventListener('click', () => {
+          activeChip?.classList.remove('active');
+          activeChip = chip === activeChip ? null : chip;
+          activeChip?.classList.add('active');
+          renderRecipes();
+        });
+        container.appendChild(chip);
       }
-      renderRecipes();
-    }
-
-    function toggleSource(source, chip) {
-      if (activeSource === source) {
-        activeSource = null;
-        chip.classList.remove('active');
-      } else {
-        activeSource = source;
-        activeTag = null;
-        document.querySelectorAll('.tag-chip').forEach(c => c.classList.remove('active'));
-        chip.classList.add('active');
-      }
-      renderRecipes();
     }
 
     function renderRecipes() {
-      const query = document.getElementById('search').value.toLowerCase().trim();
-      let filtered = allRecipes;
-
-      if (query) {
-        filtered = filtered.filter(r =>
-          (r.title || '').toLowerCase().includes(query) ||
-          (r.description || '').toLowerCase().includes(query) ||
-          (r.source || '').toLowerCase().includes(query) ||
-          (r.referCode || '').toLowerCase().includes(query) ||
-          (r.tags || []).some(t => t.includes(query))
-        );
-      }
-
-      if (activeTag) {
-        filtered = filtered.filter(r => (r.tags || []).includes(activeTag));
-      }
-
-      if (activeSource) {
-        filtered = filtered.filter(r => r.source === activeSource);
-      }
+      const query = search.value.toLowerCase().trim();
+      const { tag, source } = activeChip?.dataset || {};
+      const filtered = allRecipes.filter(recipe => {
+        const tags = recipe.tags || [];
+        if (tag && !tags.includes(tag)) return false;
+        if (source && recipe.source !== source) return false;
+        return !query || [recipe.title, recipe.description, recipe.source, recipe.referCode, ...tags]
+          .some(value => value?.toLowerCase().includes(query));
+      });
 
       const container = document.getElementById('content');
 
@@ -567,42 +473,28 @@
     }
 
     function recipeCard(r) {
+      const url = webUrl(r.url);
       const title = escapeHtml((r.title || 'Untitled Recipe').slice(0, 80));
       const desc = r.description ? escapeHtml(r.description.slice(0, 150)) : '';
       const source = r.source ? `<span class="source-badge">${escapeHtml(r.source)}</span>` : '';
       const shares = r.shareCount > 1 ? `<span class="shares"><strong>${r.shareCount}</strong> shares</span>` : '';
-      const author = (r.sharedBy && r.sharedBy[0]) ? `<span class="author">by ${escapeHtml(r.sharedBy[0].name)}</span>` : '';
       const code = r.referCode ? `<span class="refer-code"><code>${escapeHtml(r.referCode)}</code></span>` : '';
       const tags = (r.tags || []).slice(0, 4).map(t => `<span class="tag">${escapeHtml(t)}</span>`).join('');
       const tagsHtml = tags ? `<div class="tags">${tags}</div>` : '';
 
       return `
-        <a href="${escapeHtml(r.url)}" target="_blank" rel="noopener noreferrer" class="recipe-card glass">
+        <a ${url ? `href="${url}"` : ''} target="_blank" rel="noopener noreferrer" class="recipe-card glass">
           <span class="link-icon">&nearr;</span>
           <div class="title">${title}</div>
           ${code ? `<div class="refer-code-line">${code}</div>` : ''}
           ${desc ? `<div class="description">${desc}</div>` : ''}
           <div class="meta">
-            ${source}${shares}${author}
+            ${source}${shares}
           </div>
           ${tagsHtml}
         </a>`;
     }
 
-    function escapeHtml(str) {
-      const div = document.createElement('div');
-      div.textContent = str;
-      return div.innerHTML;
-    }
-
-    // Search debounce
-    let searchTimeout;
-    document.getElementById('search').addEventListener('input', () => {
-      clearTimeout(searchTimeout);
-      searchTimeout = setTimeout(renderRecipes, 200);
-    });
-
-    // Init
     loadRecipes();
   </script>
 </body>

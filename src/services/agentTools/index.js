@@ -15,12 +15,12 @@ const TOOL_SCHEMAS = [
 ];
 
 async function dispatch(name, args, ctx) {
+  if (!Object.hasOwn(HANDLERS, name)) return { error: 'unknown_tool' };
   const handler = HANDLERS[name];
-  if (!handler) return { error: 'unknown_tool', name };
   try {
     return await handler(args || {}, ctx || {});
-  } catch (err) {
-    return { error: 'tool_threw', message: err.message };
+  } catch {
+    return { error: 'tool_threw' };
   }
 }
 

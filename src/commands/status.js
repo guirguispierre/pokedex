@@ -73,12 +73,12 @@ async function handleCheck(interaction) {
 
   const { store, fetcher } = getDeps();
   const poller = createPoller({
-    client: interaction.client,
+    guild: interaction.guild,
     fetcher, store, config,
   });
 
   try {
-    let raw = await poller.runTickForGuild(interaction.guildId);
+    let raw = await poller.runTick();
     if (!raw) raw = await poller.fetchOnce();
     const snap = normalize(raw);
     const apiUrl = config.getConfig('status_api_url') || 'https://status.poke.com/api/v2/summary.json';
@@ -157,13 +157,13 @@ async function handleSetup(interaction) {
   const required = [
     PermissionFlagsBits.ViewChannel,
     PermissionFlagsBits.SendMessages,
-    PermissionFlagsBits.ManageMessages,
+    PermissionFlagsBits.ReadMessageHistory,
+    PermissionFlagsBits.PinMessages,
     PermissionFlagsBits.EmbedLinks,
   ];
-  const missing = required.filter(p => !channel.permissionsFor(me).has(p));
-  if (missing.length > 0) {
+  if (!channel.permissionsFor(me)?.has(required)) {
     return interaction.editReply({
-      content: `I'm missing permissions in ${channel}: need **View Channel**, **Send Messages**, **Manage Messages**, and **Embed Links**.`,
+      content: `I need **View Channel**, **Send Messages**, **Read Message History**, **Pin Messages**, and **Embed Links** in ${channel}.`,
     });
   }
 
@@ -175,10 +175,10 @@ async function handleSetup(interaction) {
   });
 
   const poller = createPoller({
-    client: interaction.client, fetcher, store, config,
+    guild: interaction.guild, fetcher, store, config,
   });
   try {
-    await poller.runTickForGuild(interaction.guildId);
+    await poller.runTick();
   } catch (err) {
     console.warn('[status] initial tick failed:', err?.message);
   }
@@ -198,7 +198,7 @@ async function handleDisable(interaction) {
 
   if (existing.pinnedMessageId && existing.channelId) {
     try {
-      const ch = await interaction.client.channels.fetch(existing.channelId);
+      const ch = await interaction.guild.channels.fetch(existing.channelId);
       const msg = await ch.messages.fetch(existing.pinnedMessageId);
       await msg.unpin().catch(() => {});
     } catch (err) {
@@ -210,4 +210,4 @@ async function handleDisable(interaction) {
   await interaction.editReply({ content: 'Status tracking disabled. Run `/status setup` to re-enable.' });
 }
 
-module.exports = { data: commandData, execute, handleIncidentButton };
+module.exports = { data: commandData, requiresFirebase: true, execute, handleIncidentButton };

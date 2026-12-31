@@ -46,7 +46,7 @@ async function handleAfkMentions(message) {
 
     const duration = formatDuration(Date.now() - afkData.timestamp);
     try {
-      await message.reply({ content: `Welcome back **${message.author.username}**! You were AFK for ${duration}.`, allowedMentions: { repliedUser: false } });
+      await message.reply({ content: `Welcome back **${message.author.username}**! You were AFK for ${duration}.`, allowedMentions: { parse: [], repliedUser: false } });
     } catch {
       // Best effort
     }
@@ -66,7 +66,7 @@ async function handleAfkMentions(message) {
 
   if (afkNotices.length > 0) {
     try {
-      await message.reply({ content: afkNotices.join('\n'), allowedMentions: { repliedUser: false } });
+      await message.reply({ content: afkNotices.join('\n'), allowedMentions: { parse: [], repliedUser: false } });
     } catch {
       // Best effort
     }

@@ -1,5 +1,6 @@
-const { SlashCommandBuilder } = require('discord.js');
+const { SlashCommandBuilder, MessageFlags } = require('discord.js');
 const firestore = require('../services/firestore');
+const { canAddContext } = require('../utils/permissions');
 const {
   normalizeAdditionalContextText,
   refreshTriageEmbedForIssue,
@@ -15,13 +16,16 @@ const data = new SlashCommandBuilder()
       .setMaxLength(1024));
 
 async function execute(interaction) {
-  await interaction.deferReply({ ephemeral: true });
+  await interaction.deferReply({ flags: MessageFlags.Ephemeral });
   try {
     const thread = interaction.channel;
     const issue = thread?.isThread?.() ? await firestore.getIssueByThreadId(thread.id) : null;
     if (!issue) {
       await interaction.editReply({ content: 'Run this inside a Pokedex issue thread.' });
       return;
+    }
+    if (!canAddContext(interaction, issue)) {
+      return interaction.editReply({ content: 'Only the original reporter or a moderator can add context.' });
     }
 
     const text = normalizeAdditionalContextText(interaction.options.getString('text'));
@@ -54,4 +58,4 @@ async function execute(interaction) {
   }
 }
 
-module.exports = { data, execute };
+module.exports = { data, requiresFirebase: true, execute };

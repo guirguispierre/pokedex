@@ -1,6 +1,6 @@
+const { isPublicChannel } = require('../utils/publicChannel');
 const { SlashCommandBuilder, EmbedBuilder, PermissionFlagsBits } = require('discord.js');
 const admin = require('firebase-admin');
-const { getConfig } = require('../config/config');
 
 function getDb() {
   return admin.firestore();
@@ -95,6 +95,7 @@ async function handleStarReaction(reaction, user) {
   if (reaction.emoji.name !== '⭐') return;
 
   const message = reaction.message;
+  if (!isPublicChannel(message.channel)) return;
   if (message.partial) {
     try { await message.fetch(); } catch { return; }
   }
@@ -168,4 +169,4 @@ async function handleStarReaction(reaction, user) {
   }
 }
 
-module.exports = { data: commandData, execute, handleStarReaction };
+module.exports = { data: commandData, requiresFirebase: true, execute, handleStarReaction };

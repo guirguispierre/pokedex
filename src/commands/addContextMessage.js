@@ -1,5 +1,6 @@
-const { ContextMenuCommandBuilder, ApplicationCommandType } = require('discord.js');
+const { ContextMenuCommandBuilder, ApplicationCommandType, MessageFlags } = require('discord.js');
 const firestore = require('../services/firestore');
+const { canAddContext } = require('../utils/permissions');
 const {
   normalizeAdditionalContextText,
   refreshTriageEmbedForIssue,
@@ -13,7 +14,7 @@ async function execute(interaction) {
   // Defer up front — every other path here makes at least one network call
   // (Firestore read/update, channel.messages.fetch, message.edit) and Discord
   // will time out the interaction without a deferred reply under normal latency.
-  await interaction.deferReply({ ephemeral: true });
+  await interaction.deferReply({ flags: MessageFlags.Ephemeral });
 
   try {
     const thread = interaction.channel;
@@ -21,6 +22,9 @@ async function execute(interaction) {
     if (!issue) {
       await interaction.editReply({ content: 'Run this on a message inside a Pokedex issue thread.' });
       return;
+    }
+    if (!canAddContext(interaction, issue)) {
+      return interaction.editReply({ content: 'Only a moderator or the original reporter adding their own message can do that.' });
     }
 
     const target = interaction.targetMessage;
@@ -51,4 +55,4 @@ async function execute(interaction) {
   }
 }
 
-module.exports = { data, execute };
+module.exports = { data, requiresFirebase: true, execute };

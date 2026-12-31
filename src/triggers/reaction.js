@@ -1,6 +1,7 @@
 const { enqueue } = require('../services/queue');
 const { processIssue } = require('../services/pipeline');
 const { getConfig } = require('../config/config');
+const firestore = require('../services/firestore');
 
 async function handleReaction(reaction, user) {
   // Ignore bot reactions
@@ -23,6 +24,8 @@ async function handleReaction(reaction, user) {
     }
   }
 
+  if (reaction.count > 1) return;
+
   const message = reaction.message;
   if (message.partial) {
     try {
@@ -37,20 +40,14 @@ async function handleReaction(reaction, user) {
 
   // Don't create new issues from messages inside an existing issue thread
   if (message.channel.isThread()) {
-    const linkedIssue = await require('../services/firestore').getIssueByThreadId(message.channel.id);
+    const linkedIssue = await firestore.getIssueByThreadId(message.channel.id);
     if (linkedIssue) return;
   }
 
-  // Only process the FIRST reaction — ignore if someone already reacted with this emoji
-  if (reaction.count > 1) return;
-
-  // Also check Firestore in case the bot restarted and lost cache
-  const alreadyFiled = await require('../services/firestore').isDuplicate(message.id);
-  if (alreadyFiled) return;
-
   const text = message.content?.trim();
   if (!text) {
-    // Per spec: reply when message has no understandable content
+    // Nonempty reports are checked for duplicates in the queue, immediately before classification.
+    if (await firestore.isDuplicate(message.id)) return;
     try {
       await message.reply("I couldn't understand an issue from that message.");
     } catch {

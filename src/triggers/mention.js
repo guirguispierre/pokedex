@@ -1,4 +1,5 @@
 const { EmbedBuilder } = require('discord.js');
+const firestore = require('../services/firestore');
 const { enqueue } = require('../services/queue');
 const { processIssue } = require('../services/pipeline');
 
@@ -73,6 +74,10 @@ async function handleMention(message) {
 
     await message.reply({ embeds: [embed] });
     return;
+  }
+
+  if (!firestore.isEnabled()) {
+    return message.reply('Issue reporting is unavailable because Firebase is not configured.');
   }
 
   // Rate limit issue submissions per user

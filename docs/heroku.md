@@ -11,7 +11,7 @@ Required for bot login and guild command registration:
 
 - `DISCORD_TOKEN`: Discord bot token.
 - `DISCORD_APP_ID`: Discord application ID.
-- `DISCORD_GUILD_ID`: guild in which commands are registered.
+- `DISCORD_GUILD_ID`: the only server this worker serves. Give it a dedicated Firestore database.
 
 Required for full Firebase-backed functionality (otherwise those features no-op):
 
@@ -26,15 +26,15 @@ Optional:
 
 - `OPENROUTER_API_KEY`: enables AI classification/tagging; needed for full AI functionality.
 - `POKEDEX_OWNER_ID`: owner Discord user ID, unless configured in Firestore/defaults.
-- `POKEDEX_DISABLE_TRIAGE`: exactly `true` disables issue triage.
+- `POKEDEX_DISABLE_TRIAGE`: exactly `true` disables triage embeds and scheduled digests. Report storage and AI processing are separate.
 - `DASHBOARD_URL`: public recipe/dashboard link used by Discord commands; point
   it at a separately hosted frontend/API, not this worker.
 - `DASHBOARD_PORT`: local listener port (default 3000 locally). On Heroku the
   dashboard is disabled unless explicitly set. Even then it binds loopback only
   and is **not routed publicly**; do not set it for normal worker operation.
-- `DASHBOARD_API_KEY`: protects authenticated dashboard endpoints if enabled;
-  public recipe/feedback endpoints remain public. Without a key, protected
-  endpoints allow localhost only.
+- `DASHBOARD_API_KEY` adds a required `X-API-Key` header to loopback-only issue
+  and stats endpoints. Without this key these endpoints are disabled on Heroku.
+  Only `/api/recipes` is public. Never proxy the whole listener.
 - `OPENROUTER_MODEL`: only the standalone `scripts/retag-recipes.js` migration
   uses this; defaults to `openai/gpt-4o-mini`.
 - `DYNO`: supplied automatically by Heroku, used to disable the dashboard by
@@ -52,8 +52,7 @@ heroku config:set --app YOUR_APP FIREBASE_PROJECT_ID='YOUR_PROJECT_ID' FIREBASE_
 heroku config:set --app YOUR_APP OPENROUTER_API_KEY='YOUR_OPENROUTER_KEY'
 ```
 
-Enable the required Discord privileged intents (Message Content, Server Members,
-and Presence) in the developer portal and grant the bot appropriate permissions.
+Enable the required Discord privileged intents (Message Content and Server Members) in the developer portal and grant the bot appropriate permissions.
 Enable Firestore and grant the service account access to the project.
 
 ## Scaling and uptime

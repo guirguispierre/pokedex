@@ -2,7 +2,7 @@
 // Firestore is stubbed with an in-memory fake (preserving FieldValue.increment
 // and serverTimestamp semantics) so no network / real Firebase is involved.
 
-const { test, describe, beforeEach, afterEach } = require('node:test');
+const { test, describe, afterEach } = require('node:test');
 const assert = require('node:assert/strict');
 const admin = require('firebase-admin');
 

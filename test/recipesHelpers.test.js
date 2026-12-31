@@ -22,8 +22,8 @@ describe('extractTags', () => {
   });
 
   test('does NOT match substrings of unrelated words', () => {
-    // "notify" must use word boundary, so "notified" should NOT trigger.
-    assert.ok(!extractTags('I was notifying my team').includes('notify'));
+    assert.ok(!extractTags('I was notifying my team').includes('notification'));
+    assert.ok(!extractTags('Google calls').includes('google-calendar'));
     // "code" is a common English word; ensure we don't match inside "encoded" or "barcode".
     assert.ok(!extractTags('encoded data').includes('coding'));
     assert.ok(!extractTags('barcode scanner').includes('coding'));

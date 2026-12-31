@@ -1,14 +1,13 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
+const { fakeStaffChannel, fakeStaffGuild } = require('./helpers/staffChannels');
 const { normalizeKey, shouldRepingAtCount, record } = require('../src/services/capabilityGap');
-const { fakeFirestore, fakeChannel, fakeGuild } = require('./helpers/mocks');
+const { fakeFirestore } = require('./helpers/mocks');
 
 test('normalizeKey maps variant titles to the same key', () => {
   const a = normalizeKey('Log query tool');
   const b = normalizeKey('log-query tool');
-  const c = normalizeKey('TOOLS for querying logs');
   assert.equal(a, b);
-  // c is a slightly different wording — may not match, but the two variants above MUST.
 });
 
 test('normalizeKey strips common stopwords', () => {
@@ -31,17 +30,17 @@ test('record creates new gap + channel post on first occurrence', async () => {
   const firestore = fakeFirestore();
   const postedMessages = [];
   const channel = {
-    ...fakeChannel({ id: 'pc', name: 'pokedex-testing' }),
+    ...fakeStaffChannel({ id: 'pc', name: 'pokedex-testing' }),
     send: async (payload) => {
       const msg = { id: `post_${postedMessages.length + 1}`, edit: async (p) => { msg.payload = p; } };
       postedMessages.push({ id: msg.id, payload });
       return msg;
     },
   };
-  const guild = fakeGuild({ channels: [channel] });
+  const guild = fakeStaffGuild({ channels: [channel] });
 
   const gap = { title: 'log query tool', detail: 'would have confirmed by checking server logs' };
-  await record({ gap, issueId: 'i1', guild, firestore, ownerId: '123456789012345678', channelName: 'pokedex-testing' });
+  await record({ gap, issueId: 'i1', guild, firestore, ownerId: '123456789012345678' });
 
   const stored = await firestore.getGapByKey(normalizeKey('log query tool'));
   assert.ok(stored);
@@ -65,7 +64,7 @@ test('record edits existing post on second occurrence without re-pinging', async
 
   let edited = null;
   const channel = {
-    ...fakeChannel({ id: 'pc', name: 'pokedex-testing' }),
+    ...fakeStaffChannel({ id: 'pc', name: 'pokedex-testing' }),
     send: async () => { throw new Error('should not post again'); },
     messages: {
       fetch: async (id) => {
@@ -74,14 +73,31 @@ test('record edits existing post on second occurrence without re-pinging', async
       },
     },
   };
-  const guild = fakeGuild({ channels: [channel] });
+  const guild = fakeStaffGuild({ channels: [channel] });
 
   const gap = { title: 'Log Query Tool', detail: 'same gap' };
-  await record({ gap, issueId: 'i2', guild, firestore, ownerId: '123456789012345678', channelName: 'pokedex-testing' });
+  await record({ gap, issueId: 'i2', guild, firestore, ownerId: '123456789012345678' });
 
   const stored = await firestore.getGapByKey(normalizeKey('log query tool'));
   assert.equal(stored.occurrenceCount, 2);
   assert.deepEqual(stored.exampleIssueIds, ['i1', 'i2']);
   assert.ok(edited, 'existing post was edited');
   assert.ok(!edited.content.includes('<@123456789012345678>'), 'no re-ping at count 2');
+});
+
+test('a public self channel receives neither new gap details nor edits', async t => {
+  const send = t.mock.fn();
+  const fetch = t.mock.fn();
+  const channel = fakeStaffChannel({
+    name: 'pokedex-testing', send, messages: { fetch }, permissionsFor: () => ({ has: () => true }),
+  });
+  const guild = fakeStaffGuild({ channels: [channel] });
+  const firestore = fakeFirestore();
+  const gap = { title: 'log lookup', detail: 'missing a tool' };
+  await record({ gap, issueId: 'i1', guild, firestore });
+  await firestore.updateGap(normalizeKey(gap.title), { postMessageId: 'existing' });
+  await record({ gap, issueId: 'i2', guild, firestore });
+  assert.equal(send.mock.callCount(), 0);
+  assert.equal(fetch.mock.callCount(), 0);
+  assert.equal((await firestore.getGapByKey(normalizeKey(gap.title))).occurrenceCount, 2);
 });

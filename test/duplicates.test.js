@@ -110,3 +110,42 @@ describe('findDuplicate', () => {
     assert.equal(findDuplicate('gmail broken', 'gmail is not working', existing), null);
   });
 });
+
+describe('model-assisted duplicate detection', () => {
+  const { findDuplicateAI, findDuplicateClustersAI } = require('../src/services/duplicates');
+  const issues = Array.from({ length: 61 }, (_, i) => ({ id: String(i + 1), summary: 'test' }));
+
+  function mockRouter(t, payload) {
+    const previous = process.env.OPENROUTER_API_KEY;
+    process.env.OPENROUTER_API_KEY = 'unit-test';
+    t.after(() => {
+      if (previous === undefined) delete process.env.OPENROUTER_API_KEY;
+      else process.env.OPENROUTER_API_KEY = previous;
+    });
+    t.mock.method(global, 'fetch', async () => {
+      const content = '```json\n' + JSON.stringify(payload) + '\n```';
+      return Response.json({ choices: [{ message: { content } }] });
+    });
+  }
+
+  test('only accepts an explicit match in the 50 candidates sent to the model', async t => {
+    const answer = { isDuplicate: true, confidence: 93, matchIndex: 51 };
+    mockRouter(t, answer);
+    assert.equal(await findDuplicateAI('calendar', 'bug', issues), null);
+    answer.matchIndex = 50;
+    answer.isDuplicate = 'false';
+    assert.equal(await findDuplicateAI('calendar', 'bug', issues), null);
+    answer.isDuplicate = true;
+    assert.equal((await findDuplicateAI('calendar', 'bug', issues)).issue.id, '50');
+  });
+
+  test('clusters reject out-of-bounds, repeated and conflicting targets', async t => {
+    mockRouter(t, { clusters: [
+      { canonicalIndex: 1, duplicateIndices: [1, 2, 2, 3.1, 61] },
+      { canonicalIndex: 2, duplicateIndices: [3] },
+      { canonicalIndex: 3, duplicateIndices: [2, 4] },
+    ] });
+    const clusters = await findDuplicateClustersAI(issues);
+    assert.deepEqual(clusters.map(g => [g.canonical.id, ...g.duplicates.map(d => d.id)]), [['1', '2'], ['3', '4']]);
+  });
+});

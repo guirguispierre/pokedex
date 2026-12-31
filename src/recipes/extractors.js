@@ -1,78 +1,52 @@
-// Pure extraction helpers for recipes. Imported by:
-//   - src/commands/recipes.js (Discord bot command surface)
-//   - scripts/retag-recipes.js (one-off migration, intentionally lightweight)
-//   - tests/commands/recipes.test.js (vitest suite)
-//
-// Keep this file free of Discord, Firebase, or config imports so that tools
-// consuming only the extractors don't pull in the entire bot runtime.
+// One vocabulary for the model prompt, response validation and offline fallback.
+const TAG_PATTERNS = {
+  productivity: /\bproductivity\b/i,
+  travel: /\b(travel|flights?|trip)\b/i,
+  finance: /\b(finance|tax|taxes|money|budget|expense)\b/i,
+  food: /\b(food|recipe|restaurant)\b/i,
+  music: /\b(music|playlist|song)\b/i,
+  entertainment: /\b(entertainment|movie|tv)\b/i,
+  research: /\b(research|study)\b/i,
+  social: /\b(social|instagram)\b/i,
+  games: /\b(games?|puzzle)\b/i,
+  coding: /\b(code|coding|dev|developer|frontend|backend)\b/i,
+  health: /\b(health|fitness|wellness)\b/i,
+  news: /\bnews\b/i,
+  shopping: /\b(shop|shopping)\b/i,
+  education: /\b(learn|education|learning)\b/i,
+
+  search: /\b(search|find)\b/i,
+  monitoring: /\b(monitor|monitoring|watch)\b/i,
+  summarizer: /\b(summary|summarize|summarizer)\b/i,
+  tracker: /\b(track|tracker|tracking)\b/i,
+  lookup: /\b(lookup|check)\b/i,
+  automation: /\b(automate|automation)\b/i,
+  notification: /\b(notify|notification|alert)\b/i,
+  assistant: /\b(assistant|helper)\b/i,
+  integration: /\b(integration|integrate)\b/i,
+
+  gmail: /\b(gmail|email)\b/i,
+  'google-calendar': /\bgoogle cal(endar)?\b/i,
+  icloud: /\bicloud\b/i,
+  notion: /\bnotion\b/i,
+  linear: /\blinear\b/i,
+  github: /\b(github|git)\b/i,
+  tripit: /\btripit\b/i,
+  spotify: /\bspotify\b/i,
+  'apple-music': /\bapple music\b/i,
+  youtube: /\byoutube\b/i,
+  reddit: /\breddit\b/i,
+  mcp: /\bmcp\b/i,
+
+  proactive: /\bproactive\b/i,
+  scheduled: /\b(scheduled|daily|weekly)\b/i,
+  'on-demand': /\bon[ -]demand\b/i,
+};
+
+const CANONICAL_TAGS = Object.keys(TAG_PATTERNS);
 
 function extractTags(text) {
-  if (!text) return [];
-  const tags = [];
-  const lower = text.toLowerCase();
-
-  // Single-word keywords matched with \b word boundaries.
-  const singleWordKeywords = {
-    // Topics
-    travel: 'travel', flight: 'travel', flights: 'travel', trip: 'travel',
-    finance: 'finance', tax: 'finance', taxes: 'finance', money: 'finance', budget: 'finance', expense: 'finance',
-    food: 'food', recipe: 'food', restaurant: 'food',
-    music: 'music', playlist: 'music', song: 'music',
-    research: 'research', study: 'research',
-    game: 'games', games: 'games', puzzle: 'games',
-    code: 'coding', coding: 'coding', dev: 'coding', developer: 'coding', frontend: 'coding', backend: 'coding',
-    health: 'health', fitness: 'health', wellness: 'health',
-    news: 'news',
-    shop: 'shopping', shopping: 'shopping',
-    learn: 'education', education: 'education', learning: 'education',
-    productivity: 'productivity',
-    social: 'social', instagram: 'social',
-    entertainment: 'entertainment', movie: 'entertainment', tv: 'entertainment',
-    // Functions
-    search: 'search', find: 'search',
-    monitor: 'monitoring', monitoring: 'monitoring', watch: 'monitoring',
-    summary: 'summarizer', summarize: 'summarizer', summarizer: 'summarizer',
-    track: 'tracker', tracker: 'tracker', tracking: 'tracker',
-    lookup: 'lookup', check: 'lookup',
-    automate: 'automation', automation: 'automation',
-    notify: 'notification', notification: 'notification', alert: 'notification',
-    assistant: 'assistant', helper: 'assistant',
-    integration: 'integration', integrate: 'integration',
-    // Services
-    gmail: 'gmail', email: 'gmail',
-    icloud: 'icloud',
-    notion: 'notion',
-    linear: 'linear',
-    github: 'github', git: 'github',
-    tripit: 'tripit',
-    spotify: 'spotify',
-    youtube: 'youtube',
-    reddit: 'reddit',
-    mcp: 'mcp',
-    // Behavior
-    proactive: 'proactive',
-    scheduled: 'scheduled', daily: 'scheduled', weekly: 'scheduled',
-  };
-
-  // Phrase keywords — match as substrings, emit canonical forms.
-  const phraseKeywords = {
-    'google calendar': 'google-calendar',
-    'google cal': 'google-calendar',
-    'apple music': 'apple-music',
-    'on demand': 'on-demand',
-    'on-demand': 'on-demand',
-  };
-
-  for (const [keyword, tag] of Object.entries(singleWordKeywords)) {
-    const pattern = new RegExp(`\\b${keyword}\\b`);
-    if (pattern.test(lower)) tags.push(tag);
-  }
-
-  for (const [keyword, tag] of Object.entries(phraseKeywords)) {
-    if (lower.includes(keyword)) tags.push(tag);
-  }
-
-  return [...new Set(tags)];
+  return text ? CANONICAL_TAGS.filter(tag => TAG_PATTERNS[tag].test(text)) : [];
 }
 
 function inferSource(url) {
@@ -105,4 +79,4 @@ function inferSource(url) {
   }
 }
 
-module.exports = { extractTags, inferSource };
+module.exports = { CANONICAL_TAGS, extractTags, inferSource };

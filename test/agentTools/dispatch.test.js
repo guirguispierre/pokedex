@@ -1,5 +1,6 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
+const { reportContext } = require('../helpers/reportContext');
 const { TOOL_SCHEMAS, dispatch } = require('../../src/services/agentTools');
 
 test('TOOL_SCHEMAS is a non-empty array of OpenAI-shaped function tool defs', () => {
@@ -17,27 +18,14 @@ test('dispatch returns error object for unknown tool', async () => {
   assert.equal(result.error, 'unknown_tool');
 });
 
-test('dispatch catches thrown errors and returns error shape', async () => {
-  // Inject a fake ctx that makes search_issues throw
-  const ctx = {
-    firestore: {
-      searchOpenIssuesForAgent: async () => { throw new Error('boom'); },
-    },
-  };
-  const result = await dispatch('search_issues', { query: 'gmail' }, ctx);
-  // searchIssues itself returns [] on catch — this proves tools are isolated
-  assert.ok(Array.isArray(result));
+test('search failure yields no issue content', async () => {
+  const ctx = reportContext();
+  ctx.firestore.searchOpenIssuesForAgent = async () => { throw new Error('unavailable'); };
+  assert.deepEqual(await dispatch('search_issues', { query: 'gmail' }, ctx), []);
 });
 
 test('dispatch routes search_issues to searchIssues', async () => {
-  const ctx = {
-    firestore: {
-      searchOpenIssuesForAgent: async () => [
-        { id: 'a', summary: 'gmail broken', text: 'labels', status: 'open' },
-      ],
-    },
-  };
+  const ctx = reportContext({ issues: [{ id: 'a', summary: 'gmail broken', text: 'labels' }] });
   const result = await dispatch('search_issues', { query: 'gmail' }, ctx);
-  assert.ok(Array.isArray(result));
   assert.equal(result[0].id, 'a');
 });

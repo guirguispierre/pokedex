@@ -132,4 +132,4 @@ function buildStatsEmbed(issues) {
     .setTimestamp();
 }
 
-module.exports = { data: commandData, execute };
+module.exports = { data: commandData, requiresFirebase: true, execute };

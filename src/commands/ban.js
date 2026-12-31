@@ -1,9 +1,5 @@
 const { SlashCommandBuilder, EmbedBuilder, PermissionFlagsBits } = require('discord.js');
-const admin = require('firebase-admin');
-
-function getDb() {
-  return admin.firestore();
-}
+const { logAppliedAction, reasonField, notifyUser } = require('../services/moderation');
 
 const commandData = new SlashCommandBuilder()
   .setName('ban')
@@ -30,17 +26,7 @@ async function execute(interaction) {
     return interaction.editReply('I cannot ban this user. They may have higher permissions than me.');
   }
 
-  // Try to DM the user BEFORE banning
-  try {
-    const dmEmbed = new EmbedBuilder()
-      .setTitle(`🔨 You have been banned from ${interaction.guild.name}`)
-      .setColor(0xff0000)
-      .addFields({ name: 'Reason', value: reason })
-      .setTimestamp();
-    await target.send({ embeds: [dmEmbed] });
-  } catch {
-    // Can't DM user
-  }
+  await notifyUser(target, `🔨 You have been banned from ${interaction.guild.name}`, 0xff0000, reasonField(reason));
 
   try {
     await interaction.guild.members.ban(target.id, {
@@ -52,19 +38,7 @@ async function execute(interaction) {
     return interaction.editReply('Failed to ban this user. Please check bot permissions and try again.');
   }
 
-  // Log infraction
-  const db = getDb();
-  await db.collection('infractions').add({
-    type: 'ban',
-    userId: target.id,
-    username: target.username,
-    guildId: interaction.guild.id,
-    reason,
-    deleteDays,
-    moderatorId: interaction.user.id,
-    moderatorName: interaction.user.username,
-    createdAt: admin.firestore.FieldValue.serverTimestamp(),
-  });
+  await logAppliedAction(interaction, { type: 'ban', target, reason, deleteDays });
 
   const embed = new EmbedBuilder()
     .setTitle('🔨 User Banned')
@@ -72,7 +46,7 @@ async function execute(interaction) {
     .addFields(
       { name: 'User', value: `${target.username} (${target.id})`, inline: true },
       { name: 'Moderator', value: `${interaction.user}`, inline: true },
-      { name: 'Reason', value: reason },
+      reasonField(reason),
       { name: 'Messages Deleted', value: `${deleteDays} day(s)`, inline: true },
     )
     .setTimestamp();
@@ -80,4 +54,4 @@ async function execute(interaction) {
   await interaction.editReply({ embeds: [embed] });
 }
 
-module.exports = { data: commandData, execute };
+module.exports = { data: commandData, requiresFirebase: true, execute };

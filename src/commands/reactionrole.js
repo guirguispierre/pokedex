@@ -1,11 +1,9 @@
-const { SlashCommandBuilder, EmbedBuilder, PermissionFlagsBits } = require('discord.js');
+const { SlashCommandBuilder, EmbedBuilder, PermissionFlagsBits, MessageFlags } = require('discord.js');
 const admin = require('firebase-admin');
-
-function getDb() {
-  return admin.firestore();
-}
+const { isCommunityRole } = require('../utils/communityRoles');
 
 module.exports = {
+  requiresFirebase: true,
   data: new SlashCommandBuilder()
     .setName('reactionrole')
     .setDescription('Set up reaction role messages')
@@ -29,11 +27,10 @@ module.exports = {
     ),
 
   async execute(interaction) {
-    // Check if user has ManageRoles permission
-    if (!interaction.member.permissions.has(PermissionFlagsBits.ManageRoles)) {
+    if (!interaction.guild || !interaction.member?.permissions?.has(PermissionFlagsBits.ManageRoles)) {
       return interaction.reply({
         content: 'You need the **Manage Roles** permission to use this command.',
-        ephemeral: true,
+        flags: MessageFlags.Ephemeral,
       });
     }
 
@@ -46,7 +43,7 @@ module.exports = {
 };
 
 async function handleSetup(interaction) {
-  await interaction.deferReply();
+  await interaction.deferReply({ flags: MessageFlags.Ephemeral });
 
   const title = interaction.options.getString('title');
   const rolesString = interaction.options.getString('roles');
@@ -57,24 +54,32 @@ async function handleSetup(interaction) {
   const fields = [];
 
   try {
+    const { guild, member, user } = interaction;
+    const roles = await guild.roles.fetch();
     for (const pair of rolePairs) {
-      const [emoji, roleMention] = pair.split(':').map(p => p.trim());
+      const separator = pair.lastIndexOf(':');
+      const emoji = pair.slice(0, separator).trim();
+      const roleMention = pair.slice(separator + 1).trim();
 
-      if (!emoji || !roleMention) {
+      if (separator < 1 || !emoji || !roleMention) {
         return interaction.editReply({
           content: `Invalid format: "${pair}". Use format "emoji:@role"`,
         });
       }
 
-      // Extract role from mention or name
       const roleId = roleMention.replace(/[<@&>]/g, '');
-      let role;
-
-      try {
-        role = await interaction.guild.roles.fetch(roleId);
-      } catch {
+      const role = /^\d+$/.test(roleId)
+        ? roles.get(roleId)
+        : roles.find(r => r.name === roleId);
+      if (!role) {
         return interaction.editReply({
           content: `Role "${roleMention}" not found. Make sure it exists in this server.`,
+        });
+      }
+      if (!isCommunityRole(guild, role)
+          || (user.id !== guild.ownerId && member.roles.highest.comparePositionTo(role) <= 0)) {
+        return interaction.editReply({
+          content: 'Choose an unmanaged community role below the bot and your highest role. Staff permissions are not allowed.',
         });
       }
 
@@ -111,8 +116,7 @@ async function handleSetup(interaction) {
     }
 
     // Store in Firestore
-    const db = getDb();
-    await db.collection('reaction_roles').doc(message.id).set({
+    await admin.firestore().collection('reaction_roles').doc(message.id).set({
       messageId: message.id,
       channelId: interaction.channelId,
       guildId: interaction.guildId,
@@ -123,7 +127,6 @@ async function handleSetup(interaction) {
 
     return interaction.editReply({
       content: `Reaction role message created! Message ID: ${message.id}`,
-      ephemeral: true,
     });
   } catch (error) {
     console.error('Error in reactionrole setup:', error);
@@ -133,73 +136,23 @@ async function handleSetup(interaction) {
   }
 }
 
-async function handleReactionRoleAdd(reaction, user) {
-  // Ignore bots
-  if (user.bot) return;
+async function changeReactionRole(reaction, user, action) {
+  const { message, emoji } = reaction;
+  if (user.bot || !message.guild) return;
 
-  try {
-    const db = getDb();
-    const doc = await db.collection('reaction_roles').doc(reaction.message.id).get();
+  const doc = await admin.firestore().collection('reaction_roles').doc(message.id).get();
+  const menu = doc.data();
+  if (menu?.guildId !== message.guild.id || menu.channelId !== message.channelId) return;
+  const roleId = menu.roles?.[emoji.toString()];
+  if (typeof roleId !== 'string' || !roleId) return;
 
-    if (!doc.exists) {
-      return; // Message not tracked
-    }
-
-    const data = doc.data();
-    const roleId = data.roles[reaction.emoji.toString()];
-
-    if (!roleId) {
-      return; // Emoji not mapped
-    }
-
-    const guild = reaction.message.guild;
-    const member = await guild.members.fetch(user.id);
-    const role = await guild.roles.fetch(roleId);
-
-    if (!role) {
-      console.warn(`Role ${roleId} not found for reaction role ${reaction.message.id}`);
-      return;
-    }
-
-    await member.roles.add(role);
-  } catch (error) {
-    console.error('Error handling reaction role add:', error);
-  }
+  // A menu can outlive a role's original permissions or position.
+  const role = await message.guild.roles.fetch(roleId, { force: true });
+  if (!isCommunityRole(message.guild, role)) return;
+  const member = await message.guild.members.fetch(user.id);
+  if (member.user?.bot) return;
+  await member.roles[action](role);
 }
 
-async function handleReactionRoleRemove(reaction, user) {
-  // Ignore bots
-  if (user.bot) return;
-
-  try {
-    const db = getDb();
-    const doc = await db.collection('reaction_roles').doc(reaction.message.id).get();
-
-    if (!doc.exists) {
-      return; // Message not tracked
-    }
-
-    const data = doc.data();
-    const roleId = data.roles[reaction.emoji.toString()];
-
-    if (!roleId) {
-      return; // Emoji not mapped
-    }
-
-    const guild = reaction.message.guild;
-    const member = await guild.members.fetch(user.id);
-    const role = await guild.roles.fetch(roleId);
-
-    if (!role) {
-      console.warn(`Role ${roleId} not found for reaction role ${reaction.message.id}`);
-      return;
-    }
-
-    await member.roles.remove(role);
-  } catch (error) {
-    console.error('Error handling reaction role remove:', error);
-  }
-}
-
-module.exports.handleReactionRoleAdd = handleReactionRoleAdd;
-module.exports.handleReactionRoleRemove = handleReactionRoleRemove;
+module.exports.handleReactionRoleAdd = (reaction, user) => changeReactionRole(reaction, user, 'add');
+module.exports.handleReactionRoleRemove = (reaction, user) => changeReactionRole(reaction, user, 'remove');

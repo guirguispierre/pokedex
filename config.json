@@ -10,6 +10,7 @@
   "categories": ["bug", "feature_request", "ux_issue", "performance", "security", "suggestion", "other"],
   "level_announce": true,
   "feedback_forum": "feedback",
+  "recipe_approval_channel": "recipe-approval",
   "autoscrape_recipes_enabled": false,
   "autoscrape_recipes_auto_approve": false,
   "status_enabled": false,

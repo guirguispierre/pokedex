@@ -3,13 +3,48 @@ const { hasOpenRouterConfig } = require('../config/featureGates');
 
 const OPENROUTER_URL = 'https://openrouter.ai/api/v1/chat/completions';
 
-function openRouterDisabledResult(text, reason = 'OpenRouter disabled: OPENROUTER_API_KEY is missing') {
+async function requestCompletion(title, body) {
+  if (!hasOpenRouterConfig()) throw new Error('OpenRouter disabled: OPENROUTER_API_KEY is missing');
+
+  const response = await fetch(OPENROUTER_URL, {
+    method: 'POST',
+    signal: AbortSignal.timeout(30_000),
+    headers: {
+      Authorization: `Bearer ${process.env.OPENROUTER_API_KEY}`,
+      'Content-Type': 'application/json',
+      'HTTP-Referer': 'https://poke.com',
+      'X-Title': title,
+    },
+    body: JSON.stringify(body),
+  });
+  if (!response.ok) throw new Error(`OpenRouter API error: ${response.status}`);
+  const data = await response.json();
+  if (!data.choices?.[0]?.message) throw new Error('OpenRouter: no choices');
+  return data;
+}
+
+async function requestJsonContent(title, system, user, model = getConfig('model')) {
+  const data = await requestCompletion(title, {
+    model,
+    messages: [{ role: 'system', content: system }, { role: 'user', content: user }],
+    response_format: { type: 'json_object' },
+  });
+  return data.choices[0].message.content;
+}
+
+function parseJsonContent(content) {
+  const text = typeof content === 'string' ? content.trim() : '';
+  const fenced = text.match(/^```(?:json)?\s*([\s\S]*?)\s*```$/i);
+  return JSON.parse(fenced ? fenced[1] : text);
+}
+
+function unclassified(text, reason = 'OpenRouter disabled: OPENROUTER_API_KEY is missing', raw = null) {
   return {
     priority: 'unclassified',
     category: 'other',
     summary: String(text || '').slice(0, 100),
     reasoning: reason,
-    raw: null,
+    raw,
   };
 }
 
@@ -74,75 +109,33 @@ function validateResponse(parsed) {
 }
 
 async function classifyIssue(text) {
-  const model = getConfig('model');
+  if (!hasOpenRouterConfig()) return unclassified(text);
 
-  if (!hasOpenRouterConfig()) {
-    return openRouterDisabledResult(text);
-  }
-
+  let content;
   try {
-    const response = await fetch(OPENROUTER_URL, {
-      method: 'POST',
-      headers: {
-        'Authorization': `Bearer ${process.env.OPENROUTER_API_KEY}`,
-        'Content-Type': 'application/json',
-        'HTTP-Referer': 'https://poke.com',
-        'X-Title': 'Poke Issue Triage Bot',
-      },
-      body: JSON.stringify({
-        model,
-        messages: [
-          { role: 'system', content: buildSystemPrompt() },
-          { role: 'user', content: text },
-        ],
-        response_format: { type: 'json_object' },
-      }),
-    });
-
-    if (!response.ok) {
-      console.error(`OpenRouter API error: ${response.status} ${response.statusText}`);
-      return { priority: 'unclassified', category: 'other', summary: text.slice(0, 100), reasoning: 'API request failed', raw: null };
-    }
-
-    const data = await response.json();
-    const content = data.choices?.[0]?.message?.content;
-
-    // Strip markdown code fences if present (e.g. ```json ... ```)
-    let cleanContent = content?.trim() ?? '';
-    if (cleanContent.startsWith('```')) {
-      cleanContent = cleanContent.replace(/^```(?:json)?\s*\n?/, '').replace(/\n?```\s*$/, '');
-    }
-
-    let parsed;
-    try {
-      parsed = JSON.parse(cleanContent);
-    } catch {
-      console.error('Failed to parse OpenRouter response as JSON:', content);
-      return { priority: 'unclassified', category: 'other', summary: text.slice(0, 100), reasoning: 'AI response was not valid JSON', raw: content };
-    }
-
-    if (!validateResponse(parsed)) {
-      console.error('OpenRouter response failed validation:', parsed);
-      return { priority: 'unclassified', category: 'other', summary: text.slice(0, 100), reasoning: 'AI response had invalid fields', raw: content };
-    }
-
-    return { ...parsed, raw: null };
+    content = await requestJsonContent('Poke Issue Triage Bot', buildSystemPrompt(), text);
   } catch (err) {
     console.error('OpenRouter request failed:', err.message);
-    return { priority: 'unclassified', category: 'other', summary: text.slice(0, 100), reasoning: `Error: ${err.message}`, raw: null };
+    return unclassified(text, `Error: ${err.message}`);
   }
+
+  let parsed;
+  try {
+    parsed = parseJsonContent(content);
+  } catch {
+    return unclassified(text, 'AI response was not valid JSON', content);
+  }
+  if (!validateResponse(parsed)) return unclassified(text, 'AI response had invalid fields', content);
+  return { ...parsed, raw: null };
+}
+
+function buildTranscript(history) {
+  return history.map(h => `[${h.role || (h.isBot ? 'BOT' : 'OTHER')}] ${h.content}`).join('\n');
 }
 
 async function evaluateIssueContext(issue, conversationHistory, extraHint) {
-  const model = getConfig('model');
-
-  if (!hasOpenRouterConfig()) {
-    return { ...normalizeEvaluation({}), responseMode: 'ignore', shouldReply: false };
-  }
-
-  const transcript = conversationHistory
-    .map(m => `[${m.role || (m.isBot ? 'BOT' : 'OTHER')}] ${m.content}`)
-    .join('\n');
+  if (!hasOpenRouterConfig()) return normalizeEvaluation({ responseMode: 'ignore' });
+  const transcript = buildTranscript(conversationHistory);
 
   const contextChecklist = {
     bug: 'steps to reproduce, expected vs actual behavior, environment/platform, frequency, screenshots or logs',
@@ -244,77 +237,43 @@ Return ONLY valid JSON — no markdown, no explanation, no code fences:
 }`;
 
   try {
-    const response = await fetch(OPENROUTER_URL, {
-      method: 'POST',
-      headers: {
-        'Authorization': `Bearer ${process.env.OPENROUTER_API_KEY}`,
-        'Content-Type': 'application/json',
-        'HTTP-Referer': 'https://poke.com',
-        'X-Title': 'Pokedex Context Evaluator',
-      },
-      body: JSON.stringify({
-        model,
-        messages: [
-          { role: 'system', content: systemPrompt },
-          { role: 'user', content: `Conversation so far:\n${transcript}` },
-        ],
-        response_format: { type: 'json_object' },
-      }),
-    });
-
-    if (!response.ok) {
-      console.error(`Context evaluator API error: ${response.status}`);
-      return { ...normalizeEvaluation({}), responseMode: 'ignore', shouldReply: false };
-    }
-
-    const data = await response.json();
-    let content = data.choices?.[0]?.message?.content?.trim() ?? '';
-    if (content.startsWith('```')) {
-      content = content.replace(/^```(?:json)?\s*\n?/, '').replace(/\n?```\s*$/, '');
-    }
-
-    const parsed = JSON.parse(content);
-    return normalizeEvaluation(parsed);
+    const content = await requestJsonContent('Pokedex Context Evaluator', systemPrompt, `Conversation so far:\n${transcript}`);
+    return normalizeEvaluation(parseJsonContent(content));
   } catch (err) {
     console.error('Context evaluator failed:', err.message);
-    return { ...normalizeEvaluation({}), responseMode: 'ignore', shouldReply: false };
+    return normalizeEvaluation({ responseMode: 'ignore' });
   }
 }
 
 function normalizeEvaluation(parsed = {}) {
   parsed = parsed || {};
-  const cf = (parsed && typeof parsed.contextFields === 'object' && !Array.isArray(parsed.contextFields) && parsed.contextFields) || {};
+  const cf = parsed.contextFields || {};
   const str = (v) => (typeof v === 'string' && v.trim() ? v : null);
   return {
-    complete: !!parsed.complete,
+    complete: parsed.complete === true,
     missing: Array.isArray(parsed.missing) ? parsed.missing : [],
     responseMode: ['ignore', 'react', 'reply'].includes(parsed.responseMode) ? parsed.responseMode : 'react',
-    // Keep `shouldReply` as derived alias for forum-path callers until Task 15 unifies them.
     shouldReply: parsed.responseMode === 'reply',
     reply: typeof parsed.reply === 'string' ? parsed.reply : null,
     triageUpdate: typeof parsed.triageUpdate === 'string' ? parsed.triageUpdate : null,
-    reclassify: !!parsed.reclassify,
-    resolved: !!parsed.resolved,
+    reclassify: parsed.reclassify === true,
+    resolved: parsed.resolved === true,
     resolvedReason: typeof parsed.resolvedReason === 'string' ? parsed.resolvedReason : null,
-    askedQuestion: !!parsed.askedQuestion,
-    shouldFile: !!parsed.shouldFile,
+    askedQuestion: parsed.askedQuestion === true,
+    shouldFile: parsed.shouldFile === true,
     contextFields: {
       expected: str(cf.expected),
       actual: str(cf.actual),
       feature: str(cf.feature),
       frequency: str(cf.frequency),
     },
-    distinctBugs: Array.isArray(parsed.distinctBugs) ? parsed.distinctBugs : [],
+    distinctBugs: Array.isArray(parsed.distinctBugs) ? parsed.distinctBugs.filter(b => str(b?.summary)) : [],
     receipt: (parsed && typeof parsed.receipt === 'object' && !Array.isArray(parsed.receipt) && parsed.receipt) || null,
   };
 }
 
 async function callWithTools({ messages, tools, images = [], model: overrideModel, maxTokens = 2000 }) {
   const model = overrideModel || getConfig('model');
-
-  if (!hasOpenRouterConfig()) {
-    throw new Error('OpenRouter disabled: OPENROUTER_API_KEY is missing');
-  }
 
   // Inject images into the first user message if provided.
   const payloadMessages = messages.map(m => ({ ...m }));
@@ -342,26 +301,8 @@ async function callWithTools({ messages, tools, images = [], model: overrideMode
     body.response_format = { type: 'json_object' };
   }
 
-  const response = await fetch(OPENROUTER_URL, {
-    method: 'POST',
-    headers: {
-      'Authorization': `Bearer ${process.env.OPENROUTER_API_KEY}`,
-      'Content-Type': 'application/json',
-      'HTTP-Referer': 'https://poke.com',
-      'X-Title': 'Pokedex Agent Triage',
-    },
-    body: JSON.stringify(body),
-  });
-
-  if (!response.ok) {
-    const text = await response.text().catch(() => '');
-    throw new Error(`openrouter ${response.status}: ${text.slice(0, 200)}`);
-  }
-
-  const data = await response.json();
-  const msg = data.choices?.[0]?.message;
-  if (!msg) throw new Error('openrouter: no choices');
-
+  const data = await requestCompletion('Pokedex Agent Triage', body);
+  const msg = data.choices[0].message;
   return {
     content: typeof msg.content === 'string' ? msg.content : null,
     tool_calls: Array.isArray(msg.tool_calls) ? msg.tool_calls : [],
@@ -369,4 +310,4 @@ async function callWithTools({ messages, tools, images = [], model: overrideMode
   };
 }
 
-module.exports = { classifyIssue, evaluateIssueContext, callWithTools, normalizeEvaluation };
+module.exports = { classifyIssue, evaluateIssueContext, callWithTools, normalizeEvaluation, buildTranscript, requestJsonContent, parseJsonContent };

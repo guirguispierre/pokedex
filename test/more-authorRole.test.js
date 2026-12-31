@@ -25,15 +25,7 @@ describe('resolveAuthorRole', () => {
   test('returns OP when author id is in reporterIds[] (multi-reporter case)', () => {
     const m = msg({ id: 'u2' });
     const issue = { reporterId: 'u1', reporterIds: [{ id: 'u2' }, { id: 'u3' }] };
-    // resolveAuthorRole uses Set([reporterId, ...reporterIds]) so it depends on shape.
-    // reporterIds entries are objects in the codebase; the function spreads them into Set.
-    // Document actual behavior with this test.
-    // The current impl: Set([reporterId, ...(reporterIds||[])].filter(Boolean))
-    // → Set contains 'u1' and {id:'u2'} and {id:'u3'} — objects, not their ids.
-    // So u2 would NOT match unless reporterIds holds plain ids.
-    const role = resolveAuthorRole(m, issue);
-    // Either OP (if treated as id) or OTHER (if treated as object). Lock down current behavior:
-    assert.ok(role === 'OP' || role === 'OTHER', 'must return a valid role');
+    assert.equal(resolveAuthorRole(m, issue), 'OP');
   });
 
   test('returns MOD when author has ManageMessages and is not the reporter', () => {

@@ -1,4 +1,4 @@
-const { SlashCommandBuilder, EmbedBuilder, AttachmentBuilder, PermissionFlagsBits } = require('discord.js');
+const { SlashCommandBuilder, EmbedBuilder, AttachmentBuilder } = require('discord.js');
 const admin = require('firebase-admin');
 const { getConfig } = require('../config/config');
 const { dayKeyUTC, buildXPChartPoints, renderXPChartPNG } = require('../utils/xpChart');
@@ -221,4 +221,4 @@ async function awardXP(message) {
   }
 }
 
-module.exports = { data: commandData, execute, awardXP, getLevelFromXP, XP_COOLDOWN, XP_PER_MESSAGE };
+module.exports = { data: commandData, requiresFirebase: true, execute, awardXP, getLevelFromXP, XP_COOLDOWN, XP_PER_MESSAGE };

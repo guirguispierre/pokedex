@@ -22,6 +22,7 @@ const statusEmojis = {
 };
 
 const moduleExports = {
+  requiresFirebase: true,
   data: new SlashCommandBuilder()
     .setName('suggest')
     .setDescription('Submit, manage, or configure suggestions')

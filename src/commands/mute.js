@@ -1,23 +1,22 @@
 const { SlashCommandBuilder, EmbedBuilder, PermissionFlagsBits } = require('discord.js');
-const admin = require('firebase-admin');
+const { logAppliedAction, reasonField, notifyUser } = require('../services/moderation');
 
-function getDb() {
-  return admin.firestore();
-}
-
+const MINUTE = 60_000;
+const HOUR = 60 * MINUTE;
+const DAY = 24 * HOUR;
 const DURATIONS = {
-  '60s': 60_000,
-  '5m': 5 * 60_000,
-  '10m': 10 * 60_000,
-  '30m': 30 * 60_000,
-  '1h': 60 * 60_000,
-  '6h': 6 * 60 * 60_000,
-  '12h': 12 * 60 * 60_000,
-  '1d': 24 * 60 * 60_000,
-  '3d': 3 * 24 * 60 * 60_000,
-  '7d': 7 * 24 * 60 * 60_000,
-  '14d': 14 * 24 * 60 * 60_000,
-  '28d': 28 * 24 * 60 * 60_000,
+  '60s': { name: '60 seconds', ms: MINUTE },
+  '5m': { name: '5 minutes', ms: 5 * MINUTE },
+  '10m': { name: '10 minutes', ms: 10 * MINUTE },
+  '30m': { name: '30 minutes', ms: 30 * MINUTE },
+  '1h': { name: '1 hour', ms: HOUR },
+  '6h': { name: '6 hours', ms: 6 * HOUR },
+  '12h': { name: '12 hours', ms: 12 * HOUR },
+  '1d': { name: '1 day', ms: DAY },
+  '3d': { name: '3 days', ms: 3 * DAY },
+  '7d': { name: '7 days', ms: 7 * DAY },
+  '14d': { name: '14 days', ms: 14 * DAY },
+  '28d': { name: '28 days', ms: 28 * DAY },
 };
 
 const commandData = new SlashCommandBuilder()
@@ -27,20 +26,7 @@ const commandData = new SlashCommandBuilder()
   .addUserOption(opt => opt.setName('user').setDescription('User to mute').setRequired(true))
   .addStringOption(opt =>
     opt.setName('duration').setDescription('How long').setRequired(true)
-      .addChoices(
-        { name: '60 seconds', value: '60s' },
-        { name: '5 minutes', value: '5m' },
-        { name: '10 minutes', value: '10m' },
-        { name: '30 minutes', value: '30m' },
-        { name: '1 hour', value: '1h' },
-        { name: '6 hours', value: '6h' },
-        { name: '12 hours', value: '12h' },
-        { name: '1 day', value: '1d' },
-        { name: '3 days', value: '3d' },
-        { name: '7 days', value: '7d' },
-        { name: '14 days', value: '14d' },
-        { name: '28 days', value: '28d' },
-      ))
+      .addChoices(...Object.entries(DURATIONS).map(([value, { name }]) => ({ name, value }))))
   .addStringOption(opt => opt.setName('reason').setDescription('Reason for mute').setRequired(false));
 
 // Reusable Discord-timeout path (also used by the scam scanner). Returns false
@@ -56,7 +42,8 @@ async function execute(interaction) {
   const target = interaction.options.getUser('user');
   const durationKey = interaction.options.getString('duration');
   const reason = interaction.options.getString('reason') || 'No reason provided';
-  const durationMs = DURATIONS[durationKey];
+  const durationMs = DURATIONS[durationKey]?.ms;
+  if (!durationMs) return interaction.editReply('Invalid mute duration.');
 
   const member = await interaction.guild.members.fetch(target.id).catch(() => null);
   if (!member) return interaction.editReply('Could not find that member in the server.');
@@ -69,22 +56,7 @@ async function execute(interaction) {
     return interaction.editReply('Failed to mute this user. Please check bot permissions and try again.');
   }
 
-  // The mute already applied; a failed log shouldn't be reported as a failed mute.
-  try {
-    await getDb().collection('infractions').add({
-      type: 'mute',
-      userId: target.id,
-      username: target.username,
-      guildId: interaction.guild.id,
-      reason,
-      duration: durationKey,
-      moderatorId: interaction.user.id,
-      moderatorName: interaction.user.username,
-      createdAt: admin.firestore.FieldValue.serverTimestamp(),
-    });
-  } catch (err) {
-    console.error('Failed to log mute infraction:', err);
-  }
+  await logAppliedAction(interaction, { type: 'mute', target, reason, duration: durationKey });
 
   const embed = new EmbedBuilder()
     .setTitle('🔇 User Muted')
@@ -93,21 +65,14 @@ async function execute(interaction) {
       { name: 'User', value: `${target} (${target.username})`, inline: true },
       { name: 'Duration', value: durationKey, inline: true },
       { name: 'Moderator', value: `${interaction.user}`, inline: true },
-      { name: 'Reason', value: reason },
+      reasonField(reason),
     )
     .setTimestamp();
 
-  try {
-    await target.send({ embeds: [new EmbedBuilder()
-      .setTitle(`🔇 You have been muted in ${interaction.guild.name}`)
-      .setColor(0xe67e22)
-      .addFields({ name: 'Duration', value: durationKey }, { name: 'Reason', value: reason })
-      .setTimestamp()] });
-  } catch {
-    // Can't DM user
-  }
+  await notifyUser(target, `🔇 You have been muted in ${interaction.guild.name}`, 0xe67e22,
+    { name: 'Duration', value: durationKey }, reasonField(reason));
 
   await interaction.editReply({ embeds: [embed] });
 }
 
-module.exports = { data: commandData, execute, applyTimeout };
+module.exports = { data: commandData, requiresFirebase: true, execute, applyTimeout };

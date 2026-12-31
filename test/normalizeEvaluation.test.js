@@ -46,3 +46,10 @@ describe('normalizeEvaluation', () => {
     assert.doesNotThrow(() => normalizeEvaluation(null));
   });
 });
+
+test('string flags cannot resolve or file a report and invalid child summaries are discarded', () => {
+  const out = normalizeEvaluation({ resolved: 'false', shouldFile: 'false', distinctBugs: [null, {}, { summary: 'valid' }] });
+  assert.equal(out.resolved, false);
+  assert.equal(out.shouldFile, false);
+  assert.deepEqual(out.distinctBugs, [{ summary: 'valid' }]);
+});

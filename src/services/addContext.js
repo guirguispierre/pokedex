@@ -10,32 +10,26 @@ function normalizeAdditionalContextText(input) {
   return trimmed;
 }
 
-function buildTriageRefreshPayload(issue, issueId) {
+function buildTriageRefreshPayload(issue, issueId, { field, color } = {}) {
   const embed = buildIssueEmbed(issue, issueId);
-  embed.setTimestamp();
+  if (color != null) embed.setColor(color);
+  if (field) embed.addFields(field);
   return { embeds: [embed] };
 }
 
-// Prefer the channel that actually holds the message (issue.triageChannelId)
-// over the configured triage channel. Configured channels can change between
-// posting and editing, and `pokedex_bot` issues may have used the eng-triage
-// fallback — in either case findTriageChannel would point at the wrong place
-// and the edit would silently fail.
-async function resolveTriageChannel(guild, issue) {
-  const stored = issue.triageChannelId
-    ? guild?.channels?.cache?.get?.(issue.triageChannelId)
-    : null;
-  if (stored && stored.isTextBased?.()) return stored;
-  return findTriageChannel(guild, issue.target);
+function resolveTriageChannel(guild, issue) {
+  if (issue.guildId && issue.guildId !== guild?.id) return null;
+  return findTriageChannel(guild, issue.target, issue.triageChannelId);
 }
 
-async function refreshTriageEmbedForIssue(guild, issue, issueId) {
-  if (!issue.triageMessageId) return false;
-  const channel = await resolveTriageChannel(guild, issue);
+async function refreshTriageEmbedForIssue(guild, issue, issueId, options) {
+  if (!issue?.triageMessageId) return false;
+  const channel = resolveTriageChannel(guild, issue);
   if (!channel) return false;
   try {
     const msg = await channel.messages.fetch(issue.triageMessageId);
-    await msg.edit(buildTriageRefreshPayload(issue, issueId));
+    if (resolveTriageChannel(guild, issue)?.id !== channel.id) return false;
+    await msg.edit(buildTriageRefreshPayload(issue, issueId, options));
     return true;
   } catch {
     return false;

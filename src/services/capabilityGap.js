@@ -1,3 +1,7 @@
+const { findStaffChannel, isTriageEnabled } = require('./triage');
+const { getConfig } = require('../config/config');
+const { toIsoString } = require('../utils/timestamps');
+
 const STOPWORDS = new Set([
   'a', 'an', 'and', 'or', 'the', 'of', 'to', 'for', 'in', 'on', 'at',
   'with', 'by', 'from', 'i', 'me', 'my', 'you', 'your', 'it', 'is', 'be',
@@ -20,16 +24,12 @@ function shouldRepingAtCount(n) {
   return n === 1 || n === 3 || n === 10 || n === 50;
 }
 
-function findChannelByName(guild, name) {
-  return guild?.channels?.cache?.find?.(c => c.name === name && c.isTextBased?.()) || null;
+function gapChannel(guild) {
+  return isTriageEnabled() ? findStaffChannel(guild, getConfig('pokedex_self_channel')) : null;
 }
 
 function buildEmbedContent({ gap, occurrenceCount, firstSeenAt, lastSeenAt, status, exampleIssueIds, ownerPing }) {
-  const when = (iso) => {
-    if (!iso) return 'just now';
-    const d = typeof iso === 'string' ? new Date(iso) : iso;
-    return d.toISOString();
-  };
+  const when = value => toIsoString(value) || 'just now';
   const lines = [
     `🔧 **Capability gap: ${gap.title}**`,
     `Seen **${occurrenceCount}** time${occurrenceCount === 1 ? '' : 's'} (first: ${when(firstSeenAt)}, last: ${when(lastSeenAt)})`,
@@ -44,18 +44,14 @@ function buildEmbedContent({ gap, occurrenceCount, firstSeenAt, lastSeenAt, stat
   return lines.join('\n');
 }
 
-async function record({ gap, issueId, guild, firestore, ownerId, channelName }) {
+async function record({ gap, issueId, guild, firestore, ownerId }) {
   if (!gap?.title || !gap?.detail) return;
-  const channel = findChannelByName(guild, channelName);
   const normalizedKey = normalizeKey(gap.title);
   const nowIso = new Date().toISOString();
 
   const existing = await firestore.getGapByKey(normalizedKey);
 
   if (existing) {
-    // NOTE: 'shipped' and 'wont_do' statuses are intentionally never set by
-    // this service — they are reserved for future admin lifecycle commands
-    // (Spec B). Until then this branch is unreachable.
     if (existing.status === 'shipped' || existing.status === 'wont_do') {
       await firestore.updateGap(normalizedKey, {
         occurrenceCount: (existing.occurrenceCount || 0) + 1,
@@ -71,6 +67,7 @@ async function record({ gap, issueId, guild, firestore, ownerId, channelName }) 
       exampleIssueIds: newExamples,
       title: gap.title,
     });
+    const channel = gapChannel(guild);
     if (channel && existing.postMessageId) {
       try {
         const msg = await channel.messages.fetch(existing.postMessageId);
@@ -84,7 +81,8 @@ async function record({ gap, issueId, guild, firestore, ownerId, channelName }) 
           exampleIssueIds: newExamples,
           ownerPing,
         });
-        await msg.edit({ content });
+        if (gapChannel(guild)?.id !== channel.id) return;
+        await msg.edit({ content, allowedMentions: { parse: [], users: ownerPing ? [ownerPing] : [] } });
       } catch (err) {
         console.error('capabilityGap: edit failed', err.message);
       }
@@ -92,6 +90,7 @@ async function record({ gap, issueId, guild, firestore, ownerId, channelName }) 
     return;
   }
 
+  const channel = gapChannel(guild);
   let postMessageId = null;
   if (channel) {
     try {
@@ -104,7 +103,7 @@ async function record({ gap, issueId, guild, firestore, ownerId, channelName }) 
         exampleIssueIds: [issueId],
         ownerPing: ownerId || null,
       });
-      const posted = await channel.send({ content, allowedMentions: { users: ownerId ? [ownerId] : [] } });
+      const posted = await channel.send({ content, allowedMentions: { parse: [], users: ownerId ? [ownerId] : [] } });
       postMessageId = posted?.id || null;
     } catch (err) {
       console.error('capabilityGap: post failed', err.message);

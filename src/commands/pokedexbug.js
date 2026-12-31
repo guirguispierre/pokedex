@@ -1,9 +1,9 @@
 const { SlashCommandBuilder } = require('discord.js');
 const firestore = require('../services/firestore');
-const { postIssueEmbed } = require('../services/triage');
-const agentTriage = require('../services/agentTriage');
-const { getConfig, getOwnerId } = require('../config/config');
-const capabilityGap = require('../services/capabilityGap');
+const triage = require('../services/triage');
+const { hasOpenRouterConfig } = require('../config/featureGates');
+const { getConfig } = require('../config/config');
+const { collectAttachments, classifyReport, recordCapabilityGap } = require('../services/issueIntake');
 
 const PRIORITY_CHOICES = [
   { name: 'Critical — data loss or security', value: 'critical' },
@@ -58,63 +58,37 @@ async function execute(interaction) {
   const category = interaction.options.getString('category') || 'bug';
   const screenshot = interaction.options.getAttachment('screenshot');
 
-  const attachments = [];
-  if (screenshot) {
-    attachments.push({
-      url: screenshot.url,
-      name: screenshot.name,
-      contentType: screenshot.contentType,
-      size: screenshot.size,
-      isImage: (screenshot.contentType || '').startsWith('image/'),
-    });
-  }
-
-  const imageUrls = screenshot && (screenshot.contentType || '').startsWith('image/') ? [screenshot.url] : [];
-
-  let classification = null;
-  if (getConfig('agent_enabled') !== false) {
+  const attachments = collectAttachments(screenshot ? [screenshot] : []);
+  const reporter = { reporterId: interaction.user.id, reporterName: interaction.user.username };
+  let classification;
+  if (getConfig('agent_enabled') !== false && hasOpenRouterConfig()) {
     try {
-      classification = await agentTriage.triageIssue({
-        text: `${title}\n\n${description}`,
-        images: imageUrls,
-        ctx: {
-          firestore,
-          guild: interaction.guild,
-          channelId: interaction.channelId,
-          reporterId: interaction.user.id,
-          reporterName: interaction.user.username,
-        },
+      classification = await classifyReport(`${title}\n\n${description}`, attachments, {
+        ...reporter,
+        guild: interaction.guild,
+        channelId: interaction.channelId,
       });
     } catch (err) {
       console.error('pokedexbug: agent triage failed, using user-provided values', err.message);
     }
   }
 
-  // User picked priority/category overrides everything EXCEPT target — force pokedex_bot.
-  const effectivePriority = priority; // from user selection
-  const effectiveCategory = category; // from user selection
-  const effectiveSummary = (classification?.summary && classification.summary.length > 0) ? classification.summary : title;
-  const effectiveReasoning = classification?.reasoning || 'Reported via /pokedexbug slash command';
-  const evidence = classification?.evidence || null;
-  const capabilityGapPayload = classification?.capability_gap || null;
-  const agentMeta = classification?.agentMeta || null;
-
+  // The reporter chooses priority and category. These reports always concern the bot.
   const issueData = {
     text: description,
-    reporterId: interaction.user.id,
-    reporterName: interaction.user.username,
+    ...reporter,
     guildId: interaction.guildId,
     channelId: null,
     messageId: null,
-    priority: effectivePriority,
-    category: effectiveCategory,
-    summary: effectiveSummary,
-    reasoning: effectiveReasoning,
+    priority,
+    category,
+    summary: classification?.summary || title,
+    reasoning: classification?.reasoning || 'Reported via /pokedexbug slash command',
     source: 'pokedexbug',
     attachments,
     target: 'pokedex_bot',
-    evidence,
-    agentMeta,
+    evidence: classification?.evidence || null,
+    agentMeta: classification?.agentMeta || null,
     lastEvaluatedAt: new Date().toISOString(),
   };
 
@@ -126,30 +100,17 @@ async function execute(interaction) {
     return interaction.editReply('Failed to save your bug report. Please try again in a moment.');
   }
 
-  if (capabilityGapPayload && issueId) {
-    try {
-      await capabilityGap.record({
-        gap: capabilityGapPayload,
-        issueId,
-        guild: interaction.guild,
-        firestore,
-        ownerId: getOwnerId(),
-        channelName: getConfig('pokedex_self_channel') || 'pokedex-testing',
-      });
-    } catch (err) {
-      console.error('pokedexbug: capability gap record failed', err.message);
-    }
-  }
+  await recordCapabilityGap(classification?.capability_gap, issueId, interaction.guild);
 
+  let sent;
   try {
-    await postIssueEmbed(interaction.guild, { ...issueData, id: issueId }, issueId);
+    sent = await triage.postIssueEmbed(interaction.guild, issueData, issueId);
   } catch (err) {
     console.error('pokedexbug: failed to post triage embed', err);
   }
 
-  await interaction.editReply(
-    `Thanks — bug report saved as \`${issueId}\` and sent to engineering triage.`
-  );
+  const status = sent ? ' and sent to engineering triage' : '';
+  await interaction.editReply(`Thanks — bug report saved as \`${issueId}\`${status}.`);
 }
 
-module.exports = { data: commandData, execute };
+module.exports = { data: commandData, requiresFirebase: true, execute };

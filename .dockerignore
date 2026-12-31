@@ -1,5 +1,9 @@
-node_modules
-.env
-*.log
-docs
-.git
+# Only the worker, dashboard assets, and their package metadata belong in the image.
+**
+!package.json
+!package-lock.json
+!config.json
+!src/*.js
+!src/**/*.js
+!src/dashboard/public/*.html
+!src/dashboard/public/*.mjs

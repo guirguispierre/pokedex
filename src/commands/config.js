@@ -37,18 +37,18 @@ async function execute(interaction) {
       return interaction.reply({ content: 'Config value too long (max 500 characters).', ephemeral: true });
     }
 
-    // Parse booleans and arrays
-    if (value === 'true') value = true;
-    else if (value === 'false') value = false;
-    else if (value.includes(',')) value = value.split(',').map(s => s.trim()).filter(s => s.length > 0);
+    try {
+      value = config.parseConfigValue(key, value);
+    } catch (err) {
+      return interaction.reply({ content: err.message, ephemeral: true });
+    }
 
     try {
       await config.setConfigOverride(key, value, interaction.user.id);
-      await interaction.reply({ content: `Set \`${key}\` = \`${JSON.stringify(value)}\``, ephemeral: true });
-    } catch (err) {
-      const safeMsg = err.message?.startsWith('Unknown config key') ? err.message : 'Failed to update config.';
-      await interaction.reply({ content: safeMsg, ephemeral: true });
+    } catch {
+      return interaction.reply({ content: 'Failed to update config.', ephemeral: true });
     }
+    return interaction.reply({ content: `Set \`${key}\` = \`${JSON.stringify(value)}\``, ephemeral: true });
   }
 
   if (sub === 'get') {
@@ -65,10 +65,11 @@ async function execute(interaction) {
     const key = interaction.options.getString('key');
     try {
       await config.resetConfigOverride(key);
-      await interaction.reply({ content: `Reset \`${key}\` to default`, ephemeral: true });
     } catch (err) {
-      await interaction.reply({ content: `Error: ${err.message}`, ephemeral: true });
+      const content = err.message.startsWith('Unknown config key') ? err.message : 'Failed to reset config.';
+      return interaction.reply({ content, ephemeral: true });
     }
+    return interaction.reply({ content: `Reset \`${key}\` to default`, ephemeral: true });
   }
 
   if (sub === 'list') {
@@ -88,4 +89,4 @@ async function autocomplete(interaction) {
   await interaction.respond(filtered);
 }
 
-module.exports = { data: commandData, execute, autocomplete };
+module.exports = { data: commandData, requiresFirebase: ['set', 'reset'], execute, autocomplete };

@@ -1,8 +1,12 @@
 const { describe, test } = require('node:test');
 const assert = require('node:assert/strict');
+const firestore = require('../src/services/firestore');
 
 const {
   createRaffle,
+  execute,
+  resumeActiveRaffles,
+  raffles,
   joinRaffle,
   leaveRaffle,
   pickWinner,
@@ -103,6 +107,7 @@ describe('raffle', () => {
       maxEntrants: 1,
     });
 
+    assert.deepEqual(joinRaffle(raffle, { id: 'u1' }, 1000, { roles: { cache: [] } }), { ok: false, reason: 'missing_required_role' });
     assert.deepEqual(joinRaffle(raffle, { id: 'u1' }, 1000, { roles: [] }), { ok: false, reason: 'missing_required_role' });
     assert.deepEqual(joinRaffle(raffle, { id: 'u1' }, 1000, { roles: ['eligible', 'blocked'] }), { ok: false, reason: 'blocked_role' });
     assert.deepEqual(joinRaffle(raffle, { id: 'u1' }, 1000, { roles: { cache: new Map([['eligible', {}]]) } }), { ok: true });
@@ -220,4 +225,96 @@ describe('raffle', () => {
     assert.equal(components[1].components.some((component) => component.type === 1), false);
     assert.equal(components[1].components[3].content, '-# 🎟️ 0 entered • canceled');
   });
+});
+
+function raffleCommand(t, action) {
+  const raffle = createRaffle({ title: 'Prize', description: 'Desc', hostId: 'host' });
+  raffle.guildId = 'guild';
+  raffle.messageId = 'message';
+  raffle.channelId = 'channel';
+  raffles.set(raffle.messageId, raffle);
+  t.after(() => raffles.delete(raffle.messageId));
+
+  const save = t.mock.method(firestore, 'saveRaffle', async () => {});
+  const message = { id: raffle.messageId, edit: t.mock.fn(), channel: { send: t.mock.fn() } };
+  const fetch = t.mock.fn(async () => message);
+  const replies = [];
+  const interaction = {
+    options: { getSubcommand: () => action, getString: () => 'guild:message' },
+    guildId: raffle.guildId,
+    deferReply: t.mock.fn(),
+    editReply: payload => replies.push(payload),
+    guild: { id: raffle.guildId, channels: { fetch: async () => ({ messages: { fetch } }) } },
+  };
+  return { raffle, interaction, message, fetch, save, replies };
+}
+
+test('manual pick records an empty draw without announcing a winner', async t => {
+  const { raffle, interaction, message, save, replies } = raffleCommand(t, 'pick');
+  await execute(interaction);
+  assert.ok(raffle.endedAt);
+  assert.equal(save.mock.callCount(), 1);
+  assert.equal(message.edit.mock.callCount(), 1);
+  assert.equal(message.channel.send.mock.callCount(), 0);
+  assert.equal(replies[0].content, 'Raffle ended with no entrants.');
+});
+
+test('a deadline during the message fetch prevents a stale pick from saving or announcing again', async t => {
+  const { raffle, interaction, fetch, message, save, replies } = raffleCommand(t, 'pick');
+  joinRaffle(raffle, { id: 'u1' });
+  fetch.mock.mockImplementation(async () => {
+    pickWinner(raffle);
+    return message;
+  });
+
+  await execute(interaction);
+
+  assert.equal(save.mock.callCount(), 0);
+  assert.equal(message.edit.mock.callCount(), 0);
+  assert.equal(message.channel.send.mock.callCount(), 0);
+  assert.equal(replies[0].content, 'That raffle is not active.');
+});
+
+test('simultaneous rerolls draw, save and announce only once', async t => {
+  const { raffle, interaction, message, save, replies } = raffleCommand(t, 'reroll');
+  joinRaffle(raffle, { id: 'u1' });
+  joinRaffle(raffle, { id: 'u2' });
+  pickWinner(raffle, () => 0);
+  await Promise.all([execute(interaction), execute({ ...interaction })]);
+
+  assert.equal(raffle.winnerId, 'u2');
+  assert.equal(save.mock.callCount(), 1);
+  assert.equal(message.channel.send.mock.callCount(), 1);
+  assert.equal(replies.length, 2);
+  assert.ok(replies.some(reply => reply.content.includes('already in progress')));
+  assert.ok(replies.some(reply => reply.content === 'Rerolled **Prize**: <@u2>'));
+});
+
+test('cancel checks guild, releases a failed fetch and never announces a winner', async t => {
+  const { raffle, interaction, fetch, message, save, replies } = raffleCommand(t, 'cancel');
+  await execute({ ...interaction, guildId: 'other' });
+  assert.equal(fetch.mock.callCount(), 0);
+  assert.match(replies[0].content, /another server/);
+
+  fetch.mock.mockImplementationOnce(async () => { throw new Error('gone'); });
+  await execute(interaction);
+  assert.match(replies[1].content, /could not find/);
+  assert.equal(raffle.endedAt, null);
+  assert.equal(save.mock.callCount(), 0);
+
+  await execute(interaction);
+  assert.ok(raffle.canceledAt);
+  assert.equal(save.mock.callCount(), 1);
+  assert.equal(message.channel.send.mock.callCount(), 0);
+  assert.deepEqual(replies[2], buildRaffleReplyPayload('Canceled **Prize**.'));
+});
+
+test('raffle startup skips active records from another server', async t => {
+  t.mock.method(firestore, 'listActiveRaffles', async () => [
+    { guildId: 'other', messageId: 'elsewhere', channelId: 'c', endsAt: Date.now() + 60000 },
+  ]);
+  const guild = { id: 'home', channels: { fetch: t.mock.fn() } };
+  await resumeActiveRaffles(guild);
+  assert.equal(guild.channels.fetch.mock.callCount(), 0);
+  assert.equal(raffles.has('elsewhere'), false);
 });

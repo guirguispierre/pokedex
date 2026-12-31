@@ -1,6 +1,7 @@
 'use strict';
 const { describe, test } = require('node:test');
 const assert = require('node:assert/strict');
+const { setImmediate: nextTick } = require('node:timers/promises');
 const { runThreadDecision } = require('../src/triggers/thread');
 
 function deps() {
@@ -88,7 +89,54 @@ describe('runThreadDecision', () => {
     assert.equal(d.calls.disclosed, 1, 'identityDisclosed flag set');
     assert.equal(d.calls.filed, 1, 'fileIssue invoked');
     // disclosure line was posted via fileSend before filing
-    const { IDENTITY_DISCLOSURE } = require('../src/triggers/thread');
     assert.ok(d.calls.sent.some(s => String(s).includes("automated bot")), 'identity line sent');
   });
+});
+
+test('a rate-limited reply does not count as a question or identity disclosure', async () => {
+  const d = deps();
+  d.send = () => false;
+  await runThreadDecision({
+    role: 'OP', issue: { questionTurns: 0 }, issueId: 'issue', frustration: {},
+    evaluation: { askedQuestion: true, responseMode: 'reply', reply: 'What happened?' }, deps: d,
+  });
+  assert.equal(d.calls.incremented, 0);
+  assert.equal(d.calls.disclosed, 0);
+});
+
+test('a bystander cannot cancel a pending reporter evaluation or contribute screenshots', async t => {
+  const firestore = require('../src/services/firestore');
+  const context = require('../src/services/contextEvaluator');
+  const { fakeMessage, fakeChannel } = require('./helpers/mocks');
+  const { handleThreadMessage } = require('../src/triggers/thread');
+  const screenshot = url => ({ contentType: 'image/png', url });
+  const op = fakeMessage({ id: '1', authorId: 'op', attachments: [screenshot('reporter')] });
+  const other = fakeMessage({ id: '2', authorId: 'other', content: 'hi', attachments: [screenshot('bystander')] });
+  const excluded = fakeMessage({ id: '3', authorId: 'op', attachments: [screenshot('excluded')] });
+  const second = fakeMessage({ id: '4', authorId: 'second', attachments: [screenshot('second')] });
+  op.channel = other.channel = fakeChannel({ messages: [op, other, excluded, second] });
+  op.channel.isThread = () => true;
+
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  t.mock.method(firestore, 'getIssueByThreadId', async () => ({
+    id: 'issue', reporterId: 'op', excludedMessageIds: ['3'], summary: 'prior post',
+    text: 'prior post', threadContext: [{ text: 'other thread' }], notes: 'staff notes',
+    reporterIds: [{ id: 'second' }],
+  }));
+  const append = t.mock.method(firestore, 'appendThreadContext', async () => {});
+  const vision = t.mock.method(require('../src/services/agentTriage'), 'triageIssue', async () => ({}));
+  const evaluate = t.mock.method(context, 'evaluateContext', async () => ({ responseMode: 'ignore' }));
+  const updated = t.mock.method(firestore, 'setIssueLastEvaluatedAt', async () => {});
+  await handleThreadMessage(op);
+  await handleThreadMessage(other);
+  t.mock.timers.tick(5000);
+  await nextTick();
+  assert.equal(append.mock.calls[0].arguments[2], other.id);
+  assert.equal(evaluate.mock.callCount(), 1);
+  assert.deepEqual(vision.mock.calls[0].arguments[0].images, ['reporter']);
+  assert.deepEqual(vision.mock.calls[0].arguments[0].ctx.excludedMessageIds, ['3']);
+  const [report, history] = evaluate.mock.calls[0].arguments;
+  assert.deepEqual(history.map(m => m.id), ['1']);
+  assert.doesNotMatch(JSON.stringify(report), /prior post|other thread|staff notes/);
+  assert.equal(updated.mock.callCount(), 1);
 });

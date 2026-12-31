@@ -19,27 +19,27 @@ const CATEGORIES = {
   issues: {
     title: '🐛 Issues & Triage',
     commands: [
+      '`/issue mine` — See your reports privately',
+      '`/issue status` and `/feedback status` — See aggregate counts',
+      '',
+      '**Report an issue**',
+      'Mention **@Pokedex** or react with 🐛 for a bug or 💡 for a suggestion.',
+      'Reports, replies and images may be stored and sent to an AI provider. Leave out credentials and private details.',
+      '`/exclude last <n>|on|off` — Exclude your own messages from context',
+      '`/addcontext <text>` — Add details as the original reporter in your issue thread',
+      'Right-click your message and choose Apps to add it to your report or exclude it.',
+      '',
+      '**Staff with Manage Messages**',
       '`/issue view <id>` — View full issue details',
       '`/issue list [filter]` — List open issues',
-      '`/issue mine` — See your recent reports',
       '`/issue search <query>` — Search saved issues',
-      '`/issue close <id>` — Close/resolve an issue',
-      '`/issue reopen <id>` — Reopen a closed issue',
+      '`/issue close <id>` and `/issue reopen <id>` — Change issue status',
       '`/issue assign <id> [user]` — Assign ownership',
       '`/issue note <id> <note>` — Add an internal note',
-      '`/issue status` — Show issue dashboard & counts',
       '`/merge <target> <sources>` — Merge multiple issues into one',
-      '`/feedback` — Organize and summarize feedback posts',
-      '',
-      '**How to report:**',
-      '**@Pokedex** — mention with a description',
-      '**React 🐛** — flag a message as a bug',
-      '**React 💡** — submit a suggestion',
-      '`/exclude last <n>|on|off|status|clear` — keep messages out of Pokedex\'s context',
-      'Right-click a message → Apps → **Exclude from Pokedex** — exclude one message',
-      '`/addcontext <text>` — add extra context to a filed report (run in the thread)',
-      'Right-click a message → Apps → **Add to Pokedex context** — promote a message into the report',
-      '`/backfill-numbers` — admin: assign ticket #s to older open issues',
+      '`/feedback analyze` and `/feedback-triage` — Review feedback',
+      '`/exclude status|clear` — Manage thread exclusions',
+      '`/backfill-numbers` requires Manage Server.',
     ],
   },
   mod: {
@@ -124,7 +124,7 @@ async function execute(interaction) {
       .setTitle(cat.title)
       .setColor(0x5865f2)
       .setDescription(cat.commands.join('\n'))
-      .setFooter({ text: 'Pokedex v2.1.0 • /help to see all categories' })
+      .setFooter({ text: 'Pokedex • /help to see all categories' })
       .setTimestamp();
 
     return interaction.reply({ embeds: [embed], ephemeral: true });
@@ -152,7 +152,7 @@ async function execute(interaction) {
     });
   }
 
-  embed.setFooter({ text: 'Pokedex v2.1.0 • Type / to see all commands with autocomplete' });
+  embed.setFooter({ text: 'Pokedex • Type / to see all commands with autocomplete' });
 
   await interaction.reply({ embeds: [embed], ephemeral: true });
 }

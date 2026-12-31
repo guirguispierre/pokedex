@@ -1,49 +1,8 @@
-const { SlashCommandBuilder, EmbedBuilder, ChannelType, ActionRowBuilder, ButtonBuilder, ButtonStyle } = require('discord.js');
-const { getConfig } = require('../config/config');
-const { findTriageChannel } = require('../services/triage');
+const { SlashCommandBuilder, EmbedBuilder, MessageFlags } = require('discord.js');
+const { requestJsonContent, parseJsonContent } = require('../services/openrouter');
+const { findTriageChannel, priorityColor, buildFeedbackThemeButtons } = require('../services/triage');
 const firestore = require('../services/firestore');
-
-function buildFeedbackThemeButtonsWithId(issueId) {
-  return new ActionRowBuilder().addComponents(
-    new ButtonBuilder().setCustomId(`triage_ack_${issueId}`).setLabel('Acknowledged').setEmoji('👀').setStyle(ButtonStyle.Primary),
-    new ButtonBuilder().setCustomId(`triage_fix_${issueId}`).setLabel('Fixed').setEmoji('✅').setStyle(ButtonStyle.Success),
-    new ButtonBuilder().setCustomId(`triage_wontfix_${issueId}`).setLabel("Won't Fix").setEmoji('🚫').setStyle(ButtonStyle.Secondary),
-    new ButtonBuilder().setCustomId(`triage_escalate_${issueId}`).setLabel('Escalate').setEmoji('🔺').setStyle(ButtonStyle.Danger),
-    new ButtonBuilder().setCustomId(`triage_delete_${issueId}`).setLabel('Delete').setEmoji('🗑️').setStyle(ButtonStyle.Danger),
-  );
-}
-
-function buildFeedbackThemeButtons(themeIndex) {
-  return new ActionRowBuilder().addComponents(
-    new ButtonBuilder()
-      .setCustomId(`fb_ack_${themeIndex}`)
-      .setLabel('Acknowledged')
-      .setEmoji('👀')
-      .setStyle(ButtonStyle.Primary),
-    new ButtonBuilder()
-      .setCustomId(`fb_fix_${themeIndex}`)
-      .setLabel('Fixed')
-      .setEmoji('✅')
-      .setStyle(ButtonStyle.Success),
-    new ButtonBuilder()
-      .setCustomId(`fb_wontfix_${themeIndex}`)
-      .setLabel("Won't Fix")
-      .setEmoji('🚫')
-      .setStyle(ButtonStyle.Secondary),
-    new ButtonBuilder()
-      .setCustomId(`fb_escalate_${themeIndex}`)
-      .setLabel('Escalate')
-      .setEmoji('🔺')
-      .setStyle(ButtonStyle.Danger),
-    new ButtonBuilder()
-      .setCustomId(`fb_delete_${themeIndex}`)
-      .setLabel('Delete')
-      .setEmoji('🗑️')
-      .setStyle(ButtonStyle.Danger),
-  );
-}
-
-const OPENROUTER_URL = 'https://openrouter.ai/api/v1/chat/completions';
+const { canManageMessages, denyStaffAction } = require('../utils/permissions');
 
 const commandData = new SlashCommandBuilder()
   .setName('feedback')
@@ -57,7 +16,7 @@ const commandData = new SlashCommandBuilder()
           .setRequired(false))
       .addStringOption(opt =>
         opt.setName('visibility')
-          .setDescription('Who can see the response')
+          .setDescription('Only you can see report details. Public replies show aggregate statistics.')
           .setRequired(false)
           .addChoices(
             { name: 'Only me', value: 'ephemeral' },
@@ -68,7 +27,7 @@ const commandData = new SlashCommandBuilder()
       .setDescription('Dashboard overview of feedback pipeline health')
       .addStringOption(opt =>
         opt.setName('visibility')
-          .setDescription('Who can see the response')
+          .setDescription('Only you can see report details. Public replies show aggregate statistics.')
           .setRequired(false)
           .addChoices(
             { name: 'Only me', value: 'ephemeral' },
@@ -76,12 +35,11 @@ const commandData = new SlashCommandBuilder()
           )));
 
 async function organizeFeedback(threads) {
-  const model = getConfig('model');
   const feedbackTexts = threads.map((t, i) =>
     `[${i + 1}] "${t.name}" by ${t.authorName} (${t.messageCount} replies, ${t.tags.join(', ') || 'no tags'})\n${t.firstMessage || '(no content)'}`
   ).join('\n\n---\n\n');
 
-  const systemPrompt = `You are Pokedex, an expert engineering triage AI for poke.com (a Pokemon-themed platform). Analyze these Discord feedback posts with extreme detail for the engineering team.
+  const systemPrompt = `Analyze Discord feedback for the engineering team at poke.com, an AI assistant that connects messaging, email, calendars, and other apps. Ground each finding in the supplied posts.
 
 Return ONLY valid JSON with this structure:
 {
@@ -94,7 +52,7 @@ Return ONLY valid JSON with this structure:
       "category": "bug" | "feature_request" | "ux_issue" | "performance" | "security" | "infrastructure" | "other",
       "posts": [1, 3, 7],
       "user_quotes": ["Direct quote from user 1", "Direct quote from user 3"],
-      "affected_area": "Which part of poke.com is affected (e.g. 'Authentication', 'Trading', 'Profile', 'Mobile App', 'API')",
+      "affected_area": "Which part of poke.com is affected (e.g. 'Authentication', 'Integrations', 'Recipes', 'Mobile App', 'API')",
       "estimated_users_affected": "few" | "some" | "many" | "all",
       "reproducibility": "always" | "intermittent" | "rare" | "unknown",
       "suggested_action": "Specific, actionable engineering task — be concrete (e.g. 'Check OAuth token refresh logic in auth-service, likely token expiry not being handled')",
@@ -121,74 +79,40 @@ PRIORITY GUIDELINES:
 Be extremely detailed and specific. Engineers reading this should be able to start working immediately without needing more context. Quote users directly when their words illustrate the problem well.`;
 
   try {
-    const response = await fetch(OPENROUTER_URL, {
-      method: 'POST',
-      headers: {
-        'Authorization': `Bearer ${process.env.OPENROUTER_API_KEY}`,
-        'Content-Type': 'application/json',
-        'HTTP-Referer': 'https://poke.com',
-        'X-Title': 'Pokedex Feedback Organizer',
-      },
-      body: JSON.stringify({
-        model,
-        messages: [
-          { role: 'system', content: systemPrompt },
-          { role: 'user', content: feedbackTexts },
-        ],
-        response_format: { type: 'json_object' },
-      }),
-    });
-
-    if (!response.ok) return null;
-    const data = await response.json();
-    let content = data.choices?.[0]?.message?.content?.trim() ?? '';
-    if (content.startsWith('```')) {
-      content = content.replace(/^```(?:json)?\s*\n?/, '').replace(/\n?```\s*$/, '');
-    }
-    return JSON.parse(content);
+    const content = await requestJsonContent('Pokedex Feedback Organizer', systemPrompt, feedbackTexts);
+    const analysis = parseJsonContent(content);
+    return Array.isArray(analysis?.themes) && analysis.themes.every(theme => theme && typeof theme.name === 'string')
+      ? analysis : null;
   } catch (err) {
     console.error('Feedback analysis failed:', err.message);
     return null;
   }
 }
 
-function findFeedbackChannel(guild, channelName) {
-  const normalize = (s) => s.replace(/[^\x20-\x7E]/g, '').toLowerCase().trim();
-  const target = normalize(channelName);
-
-  return guild.channels.cache.find(ch => {
-    const validTypes = [ChannelType.GuildForum, ChannelType.GuildText, ChannelType.GuildAnnouncement];
-    if (!validTypes.includes(ch.type)) return false;
-    const name = normalize(ch.name);
-    return name === target || name.includes(target);
-  });
-}
-
 async function execute(interaction) {
   const sub = interaction.options.getSubcommand();
+  if (sub === 'analyze' && !canManageMessages(interaction)) return denyStaffAction(interaction);
+
+  const isPublic = interaction.options.getString('visibility') === 'public';
+  await interaction.deferReply(isPublic ? {} : { flags: MessageFlags.Ephemeral });
   if (sub === 'analyze') return handleAnalyze(interaction);
   if (sub === 'status') return handleStatus(interaction);
-  return interaction.reply({ content: 'Unknown subcommand.', ephemeral: true });
+  return interaction.editReply('Unknown subcommand.');
 }
 
 async function handleAnalyze(interaction) {
   const limit = interaction.options.getInteger('limit') || 20;
-  const visibility = interaction.options.getString('visibility') || 'ephemeral';
-  const ephemeral = visibility === 'ephemeral';
-
-  await interaction.deferReply({ ephemeral });
-
   const guild = interaction.guild;
 
   // Read from enriched Firestore data instead of raw forum scraping
-  let issues = await firestore.getForumIssues(limit);
+  const issues = await firestore.getForumIssues(limit);
 
   if (issues.length === 0) {
     return interaction.editReply('No forum feedback issues found. Make sure the forum trigger is active.');
   }
 
   // Build enriched feedback data from issues
-  const feedbackData = issues.map((issue, i) => ({
+  const feedbackData = issues.map(issue => ({
     name: issue.summary || 'Untitled',
     authorName: issue.reporterName || 'unknown',
     messageCount: (issue.threadContext || []).length,
@@ -231,7 +155,7 @@ async function handleAnalyze(interaction) {
     await postToTriage(triageChannel, analysis, { name: 'feedback' }, feedbackData.length, interaction.user.username, savedIssueIds);
   }
 
-  await sendAnalysisReply(interaction, analysis, { name: 'feedback' }, feedbackData.length, !!triageChannel, savedIssueIds.filter(Boolean).length);
+  await sendAnalysisReply(interaction, analysis, { name: 'feedback' }, feedbackData.length, triageChannel, savedIssueIds.filter(Boolean).length);
 }
 
 function buildEnrichedText(issue) {
@@ -247,11 +171,6 @@ function buildEnrichedText(issue) {
 }
 
 async function handleStatus(interaction) {
-  const visibility = interaction.options.getString('visibility') || 'ephemeral';
-  const ephemeral = visibility === 'ephemeral';
-
-  await interaction.deferReply({ ephemeral });
-
   const issues = await firestore.getForumIssues();
 
   // Calculate stats
@@ -305,7 +224,7 @@ async function handleStatus(interaction) {
     )
     .setTimestamp();
 
-  if (oldestAwaiting) {
+  if (oldestAwaiting && interaction.ephemeral && canManageMessages(interaction)) {
     const created = oldestAwaiting.createdAt?.toDate?.() || new Date(oldestAwaiting.createdAt);
     const timestamp = Math.floor(created.getTime() / 1000);
     embed.addFields({
@@ -318,7 +237,6 @@ async function handleStatus(interaction) {
 }
 
 async function postToTriage(triageChannel, analysis, sourceChannel, threadCount, requestedBy, savedIssueIds = []) {
-  const PRIORITY_COLORS = { critical: 0xff0000, high: 0xff8c00, medium: 0xffd700, low: 0x00cc00 };
   const PRIORITY_EMOJI = { critical: '🔴', high: '🟠', medium: '🟡', low: '🟢' };
   const OWNER_EMOJI = { backend: '⚙️', frontend: '🖥️', mobile: '📱', infra: '🏗️', design: '🎨', product: '📋' };
 
@@ -379,7 +297,7 @@ async function postToTriage(triageChannel, analysis, sourceChannel, threadCount,
 
   // === THEME EMBEDS — one per theme with full detail ===
   for (const [i, theme] of (analysis.themes || []).slice(0, 10).entries()) {
-    const color = PRIORITY_COLORS[theme.priority] || 0x808080;
+    const color = priorityColor(theme.priority);
     const priorityEmoji = PRIORITY_EMOJI[theme.priority] || '⚪';
     const ownerEmoji = OWNER_EMOJI[theme.suggested_owner] || '❓';
 
@@ -447,14 +365,16 @@ async function postToTriage(triageChannel, analysis, sourceChannel, threadCount,
     const issueId = savedIssueIds[i];
     embed.setFooter({ text: `${issueId ? `Issue ID: ${issueId} | ` : ''}Related posts: ${theme.posts?.length || 0} | Source: #${sourceChannel.name}` });
 
-    // Use real issue ID for buttons if saved, otherwise use index
-    const buttonId = issueId || `fb_${i}`;
-    const buttons = issueId ? buildFeedbackThemeButtonsWithId(buttonId) : buildFeedbackThemeButtons(i);
+    const buttons = buildFeedbackThemeButtons(issueId, i);
     const msg = await triageChannel.send({ embeds: [embed], components: [buttons] });
 
     // Update Firestore with triage message ID
     if (issueId && msg) {
-      try { await firestore.updateIssueTriageMessageId(issueId, msg.id); } catch {}
+      try {
+        await firestore.updateIssueFields(issueId, { triageMessageId: msg.id, triageChannelId: triageChannel.id });
+      } catch (error) {
+        console.error(`Could not link feedback message ${msg.id} to issue ${issueId}:`, error.message);
+      }
     }
   }
 
@@ -476,18 +396,22 @@ async function postToTriage(triageChannel, analysis, sourceChannel, threadCount,
   await triageChannel.send({ embeds: [footerEmbed] });
 }
 
-async function sendAnalysisReply(interaction, analysis, channel, threadCount, postedToTriage, savedCount = 0) {
+async function sendAnalysisReply(interaction, analysis, channel, threadCount, triageChannel, savedCount = 0) {
   const SENTIMENT_EMOJI = { positive: '😊', mixed: '😐', negative: '😟' };
+  const sentiment = Object.hasOwn(SENTIMENT_EMOJI, analysis.sentiment) ? analysis.sentiment : 'mixed';
 
   const embed = new EmbedBuilder()
     .setTitle(`📊 Feedback Analysis — #${channel.name}`)
     .setColor(0x5865f2)
-    .setDescription(analysis.summary || 'No summary available.')
     .addFields(
       { name: 'Posts Analyzed', value: `${threadCount}`, inline: true },
       { name: 'Themes Found', value: `${analysis.themes?.length || 0}`, inline: true },
-      { name: 'Sentiment', value: `${SENTIMENT_EMOJI[analysis.sentiment] || '😐'} ${analysis.sentiment || 'mixed'}`, inline: true },
+      { name: 'Sentiment', value: `${SENTIMENT_EMOJI[sentiment]} ${sentiment}`, inline: true },
     );
+
+  // The generated analysis may quote reports, so public replies only show counts and sentiment.
+  if (!interaction.ephemeral) return interaction.editReply({ embeds: [embed] });
+  embed.setDescription(analysis.summary || 'No summary available.');
 
   if (analysis.top_requests?.length > 0) {
     embed.addFields({
@@ -503,13 +427,13 @@ async function sendAnalysisReply(interaction, analysis, channel, threadCount, po
     });
   }
 
-  if (postedToTriage) {
-    embed.setFooter({ text: `Detailed report posted to #eng-triage | ${savedCount} themes saved to dashboard` });
+  if (triageChannel) {
+    embed.setFooter({ text: `Detailed report posted to #${triageChannel.name} | ${savedCount} themes saved to dashboard` });
   } else {
-    embed.setFooter({ text: 'Warning: eng-triage channel not found — report not posted' });
+    embed.setFooter({ text: 'Private triage channel unavailable. The report was not posted.' });
   }
 
   await interaction.editReply({ embeds: [embed] });
 }
 
-module.exports = { data: commandData, execute };
+module.exports = { data: commandData, requiresFirebase: true, requiresOpenRouter: ['analyze'], execute };

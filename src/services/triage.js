@@ -1,4 +1,4 @@
-const { EmbedBuilder, ActionRowBuilder, ButtonBuilder, ButtonStyle } = require('discord.js');
+const { EmbedBuilder, ActionRowBuilder, ButtonBuilder, ButtonStyle, ChannelType, PermissionFlagsBits } = require('discord.js');
 const cron = require('node-cron');
 const { getConfig, getOwnerId } = require('../config/config');
 const firestore = require('./firestore');
@@ -11,53 +11,52 @@ const PRIORITY_COLORS = {
   unclassified: 0x808080,
 };
 
+function priorityColor(priority) {
+  return PRIORITY_COLORS[priority] ?? PRIORITY_COLORS.unclassified;
+}
+
 function isTriageEnabled() {
   return process.env.POKEDEX_DISABLE_TRIAGE !== 'true' && getConfig('triage_enabled') !== false;
 }
 
-function buildTriageButtons(issueId) {
-  const row1 = new ActionRowBuilder().addComponents(
-    new ButtonBuilder()
-      .setCustomId(`triage_ack_${issueId}`)
-      .setLabel('Acknowledged')
-      .setEmoji('👀')
-      .setStyle(ButtonStyle.Primary),
-    new ButtonBuilder()
-      .setCustomId(`triage_fix_${issueId}`)
-      .setLabel('Fixed')
-      .setEmoji('✅')
-      .setStyle(ButtonStyle.Success),
-    new ButtonBuilder()
-      .setCustomId(`triage_wontfix_${issueId}`)
-      .setLabel("Won't Fix")
-      .setEmoji('🚫')
-      .setStyle(ButtonStyle.Secondary),
-    new ButtonBuilder()
-      .setCustomId(`triage_escalate_${issueId}`)
-      .setLabel('Escalate')
-      .setEmoji('🔺')
-      .setStyle(ButtonStyle.Danger),
-  );
-  const row2 = new ActionRowBuilder().addComponents(
-    new ButtonBuilder()
-      .setCustomId(`triage_delete_${issueId}`)
-      .setLabel('Delete')
-      .setEmoji('🗑️')
-      .setStyle(ButtonStyle.Danger),
-    new ButtonBuilder()
-      .setCustomId(`triage_gather_${issueId}`)
-      .setLabel('Gather Context')
-      .setEmoji('💬')
-      .setStyle(ButtonStyle.Secondary),
-  );
-  return [row1, row2];
+const BUTTONS = {
+  ack: { label: 'Acknowledged', emoji: '👀', style: ButtonStyle.Primary },
+  fix: { label: 'Fixed', emoji: '✅', style: ButtonStyle.Success },
+  wontfix: { label: "Won't Fix", emoji: '🚫', style: ButtonStyle.Secondary },
+  escalate: { label: 'Escalate', emoji: '🔺', style: ButtonStyle.Danger },
+  delete: { label: 'Delete', emoji: '🗑️', style: ButtonStyle.Danger },
+  gather: { label: 'Gather Context', emoji: '💬', style: ButtonStyle.Secondary },
+};
+const STATUS_ACTIONS = ['ack', 'fix', 'wontfix', 'escalate'];
+
+function buttonRow(prefix, id, actions) {
+  const buttons = actions.map(action => {
+    const { label, emoji, style } = BUTTONS[action];
+    return new ButtonBuilder()
+      .setCustomId(`${prefix}_${action}_${id}`)
+      .setLabel(label)
+      .setEmoji(emoji)
+      .setStyle(style);
+  });
+  return new ActionRowBuilder().addComponents(buttons);
 }
 
-function buildIssueEmbed(issue, issueId) {
+function buildTriageButtons(issueId) {
+  return [
+    buttonRow('triage', issueId, STATUS_ACTIONS),
+    buttonRow('triage', issueId, ['delete', 'gather']),
+  ];
+}
+
+function buildFeedbackThemeButtons(issueId, themeIndex) {
+  return buttonRow(issueId ? 'triage' : 'fb', issueId || themeIndex, [...STATUS_ACTIONS, 'delete']);
+}
+
+function buildIssueEmbed(issue, issueId, { usedFallback = false } = {}) {
   const isSelf = issue?.target === 'pokedex_bot';
   const priority = issue.priority || 'unclassified';
-  const color = isSelf ? 0x8b5cf6 : (PRIORITY_COLORS[priority] ?? 0x808080);
-  const selfPrefix = isSelf ? '[Pokedex self] ' : '';
+  const color = isSelf ? 0x8b5cf6 : priorityColor(priority);
+  const selfPrefix = isSelf ? (usedFallback ? '[Pokedex self → fallback] ' : '[Pokedex self] ') : '';
   // isFinite excludes NaN/Infinity/string — only real ticket numbers get the prefix.
   const hasNumber = Number.isFinite(issue.number);
   const numberPrefix = hasNumber ? `#${issue.number} — ` : '';
@@ -72,13 +71,13 @@ function buildIssueEmbed(issue, issueId) {
     : null;
 
   const embed = new EmbedBuilder()
-    .setTitle(`${numberPrefix}${selfPrefix}${issue.summary || '(no summary)'}`)
+    .setTitle(`${numberPrefix}${selfPrefix}${issue.summary || '(no summary)'}`.slice(0, 256))
     .setColor(color)
     .addFields(
       { name: 'Priority', value: priority, inline: true },
       { name: 'Category', value: issue.category?.replace(/_/g, ' ') || 'other', inline: true },
       { name: 'Reporter', value: issue.reporterName || 'unknown', inline: true },
-      { name: 'Reasoning', value: issue.reasoning || '(no reasoning provided)' },
+      { name: 'Reasoning', value: (issue.reasoning || '(no reasoning provided)').slice(0, 1024) },
     )
     .setFooter({ text: hasNumber ? `Ticket #${issue.number} | Issue ID: ${issueId}` : `Issue ID: ${issueId}` })
     .setTimestamp();
@@ -106,12 +105,12 @@ function buildIssueEmbed(issue, issueId) {
       const size = a.size ? ` (${Math.round(a.size / 1024)}KB)` : '';
       return `${icon} [${a.name}](${a.url})${size}`;
     });
-    embed.addFields({ name: 'Attachments', value: attLinks.join('\n') });
+    embed.addFields({ name: 'Attachments', value: attLinks.join('\n').slice(0, 1024) });
   }
 
   if (issue.contextComplete === true) {
     embed.addFields({ name: '✅ Context Complete', value: 'Enough info for a developer to investigate' });
-  } else if (issue.source === 'forum' && issue.contextComplete !== true) {
+  } else if (issue.source === 'forum') {
     embed.addFields({ name: '⏳ Gathering Context', value: 'Pokedex is talking to the reporter' });
   }
 
@@ -134,41 +133,58 @@ function buildIssueEmbed(issue, issueId) {
   return embed;
 }
 
-function findTriageChannel(guild, target = 'poke_product') {
-  const engName = getConfig('triage_channel') || 'eng-triage';
-  const selfName = getConfig('pokedex_self_channel') || 'pokedex-testing';
+// Discord allows duplicate names. Never guess which destination staff intended.
+function findStaffChannel(guild, name) {
+  if (!guild?.id || !name) return null;
+  const everyone = guild.roles?.everyone;
+  if (everyone?.id !== guild.id) return null;
+  const channels = guild.channels?.cache?.values?.() || [];
+  const matches = Array.from(channels).filter(channel => channel.name === name);
+  if (matches.length !== 1) return null;
 
-  if (target === 'pokedex_bot') {
-    const selfChan = guild?.channels?.cache?.find?.(c => c.name === selfName && c.isTextBased?.());
-    if (selfChan) return selfChan;
-    // Fallback to eng-triage; caller should prepend [Pokedex self → fallback] in the embed title.
+  const [channel] = matches;
+  if (!channel.id || channel.guildId !== guild.id || channel.type !== ChannelType.GuildText) return null;
+  try {
+    const permissions = channel.permissionsFor(everyone);
+    return permissions?.has(PermissionFlagsBits.ViewChannel) === false ? channel : null;
+  } catch {
+    return null;
   }
-  return guild?.channels?.cache?.find?.(c => c.name === engName && c.isTextBased?.()) || null;
+}
+
+// A saved message can live in the fallback channel even after the self channel
+// becomes available again. Only accept its ID if that route is still private.
+function findTriageChannel(guild, target = 'poke_product', storedChannelId) {
+  if (!isTriageEnabled()) return null;
+  if (target === 'pokedex_bot') {
+    const self = findStaffChannel(guild, getConfig('pokedex_self_channel'));
+    if (self && (!storedChannelId || self.id === storedChannelId)) return self;
+  }
+  const engineering = findStaffChannel(guild, getConfig('triage_channel'));
+  if (storedChannelId && engineering?.id !== storedChannelId) return null;
+  return engineering;
+}
+
+function isTriageChannel(guild, channelId) {
+  return Boolean(channelId && findTriageChannel(guild, 'pokedex_bot', channelId));
 }
 
 async function postIssueEmbed(guild, issue, issueId) {
-  if (!isTriageEnabled()) return null;
-
-  const outputMode = getConfig('output_mode');
-  if (outputMode === 'summary') return null;
+  if (issue.guildId && issue.guildId !== guild?.id) return null;
+  if (!isTriageEnabled() || getConfig('output_mode') === 'summary') return null;
 
   const target = issue.target || 'poke_product';
-  const selfName = getConfig('pokedex_self_channel') || 'pokedex-testing';
+  const selfName = getConfig('pokedex_self_channel');
   const channel = findTriageChannel(guild, target);
   if (!channel) {
-    console.error(`Triage channel "${getConfig('triage_channel')}" not found`);
+    console.warn('[triage] No unique private text channel available. Skipping issue post.');
     return null;
   }
 
   // Detect if we fell back from the pokedex-self channel to eng-triage.
   const usedFallback = target === 'pokedex_bot' && channel.name !== selfName;
 
-  // Build embed; if fallback occurred, patch the title prefix.
-  const embed = buildIssueEmbed(issue, issueId);
-  if (usedFallback) {
-    const currentTitle = embed.data?.title || '';
-    embed.setTitle(currentTitle.replace(/^\[Pokedex self\] /, '[Pokedex self → fallback] '));
-  }
+  const embed = buildIssueEmbed(issue, issueId, { usedFallback });
 
   // Build owner mention for high/critical pokedex_bot issues.
   const ownerId = getOwnerId();
@@ -181,11 +197,15 @@ async function postIssueEmbed(guild, issue, issueId) {
     content: mentionLine || undefined,
     embeds: [embed],
     components: buttons,
-    allowedMentions: ownerId ? { users: [ownerId] } : undefined,
+    allowedMentions: { parse: [], users: mentionLine ? [ownerId] : [] },
   });
 
-  // Store channel ID alongside message ID so MCP servers can post updates via REST API
-  await firestore.updateIssueTriageChannelId(issueId, channel.id);
+  // A failed metadata write must not cause callers to send the same embed twice.
+  try {
+    await firestore.updateIssueFields(issueId, { triageMessageId: msg.id, triageChannelId: channel.id });
+  } catch (err) {
+    console.error(`Issue ${issueId} posted to ${channel.id}/${msg.id}, but saving its location failed:`, err.message);
+  }
 
   return msg.id;
 }
@@ -223,8 +243,7 @@ function buildDigestEmbed(issues) {
 }
 
 async function postDigest(guild) {
-  const channel = findTriageChannel(guild);
-  if (!channel) return;
+  if (!findTriageChannel(guild)) return;
 
   const interval = getConfig('summary_interval');
   const since = new Date();
@@ -235,8 +254,12 @@ async function postDigest(guild) {
   }
 
   const issues = await firestore.getIssuesSince(since);
-  const embed = buildDigestEmbed(issues);
-  await channel.send({ embeds: [embed] });
+  // The Firestore collection can outlive a guild configuration. Check both
+  // the issue scope and current channel visibility after the database read.
+  const channel = findTriageChannel(guild);
+  if (!channel) return;
+  const embed = buildDigestEmbed(issues.filter(issue => issue.guildId === guild.id));
+  await channel.send({ embeds: [embed], allowedMentions: { parse: [] } });
 }
 
 function startDigestScheduler(guild) {
@@ -253,4 +276,7 @@ function startDigestScheduler(guild) {
   }, { timezone: 'UTC' });
 }
 
-module.exports = { postIssueEmbed, startDigestScheduler, findTriageChannel, buildIssueEmbed, buildTriageButtons, isTriageEnabled };
+module.exports = {
+  priorityColor, postIssueEmbed, postDigest, startDigestScheduler, findStaffChannel, findTriageChannel, isTriageChannel,
+  buildIssueEmbed, buildTriageButtons, buildFeedbackThemeButtons, isTriageEnabled,
+};

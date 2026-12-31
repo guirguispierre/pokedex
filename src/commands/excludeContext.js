@@ -1,24 +1,24 @@
-const { ContextMenuCommandBuilder, ApplicationCommandType, PermissionFlagsBits } = require('discord.js');
+const { ContextMenuCommandBuilder, ApplicationCommandType, MessageFlags } = require('discord.js');
 const firestore = require('../services/firestore');
+const { canManageMessages } = require('../utils/permissions');
 
 const data = new ContextMenuCommandBuilder()
   .setName('Exclude from Pokedex')
   .setType(ApplicationCommandType.Message);
 
 async function execute(interaction) {
+  const target = interaction.targetMessage;
+  if (!canManageMessages(interaction) && target.author?.id !== interaction.user.id) {
+    return interaction.reply({ content: 'You can only exclude your own messages.', flags: MessageFlags.Ephemeral });
+  }
+  await interaction.deferReply({ flags: MessageFlags.Ephemeral });
   const thread = interaction.channel;
   const issue = thread?.isThread?.() ? await firestore.getIssueByThreadId(thread.id) : null;
   if (!issue) {
-    return interaction.reply({ content: 'Run this on a message inside a Pokedex issue thread.', ephemeral: true });
-  }
-  const target = interaction.targetMessage;
-  const isMod = interaction.member?.permissions?.has(PermissionFlagsBits.ManageMessages);
-  const isOwn = target.author?.id === interaction.user.id;
-  if (!isMod && !isOwn) {
-    return interaction.reply({ content: 'You can only exclude your own messages.', ephemeral: true });
+    return interaction.editReply({ content: 'Run this on a message inside a Pokedex issue thread.' });
   }
   await firestore.addExcludedMessageIds(issue.id, [target.id]);
-  return interaction.reply({ content: 'Excluded that message from Pokedex context.', ephemeral: true });
+  return interaction.editReply({ content: 'Excluded that message from Pokedex context.' });
 }
 
-module.exports = { data, execute };
+module.exports = { data, requiresFirebase: true, execute };

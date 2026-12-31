@@ -14,6 +14,7 @@ const {
 const firestore = require('../services/firestore');
 
 const raffles = new Map();
+const pendingActions = new Set();
 const RAFFLE_COLORS = {
   active: 0x5865f2,
   ended: 0x2ecc71,
@@ -35,6 +36,17 @@ function buildRaffleReplyPayload(content) {
 function normalizeMaxEntrants(maxEntrants) {
   const value = Number(maxEntrants);
   return Number.isSafeInteger(value) && value > 0 ? value : null;
+}
+
+function raffleAction(name, description, optionDescription) {
+  return subcommand => subcommand
+    .setName(name)
+    .setDescription(description)
+    .addStringOption(option => option
+      .setName('raffle')
+      .setDescription(optionDescription)
+      .setRequired(true)
+      .setAutocomplete(true));
 }
 
 const data = new SlashCommandBuilder()
@@ -94,54 +106,10 @@ const data = new SlashCommandBuilder()
           .setMaxValue(10000),
       ),
   )
-  .addSubcommand((subcommand) =>
-    subcommand
-      .setName('pick')
-      .setDescription('Pick a winner for an active raffle')
-      .addStringOption((option) =>
-        option
-          .setName('raffle')
-          .setDescription('Active raffle')
-          .setRequired(true)
-          .setAutocomplete(true),
-      ),
-  )
-  .addSubcommand((subcommand) =>
-    subcommand
-      .setName('cancel')
-      .setDescription('Cancel an active raffle')
-      .addStringOption((option) =>
-        option
-          .setName('raffle')
-          .setDescription('Active raffle')
-          .setRequired(true)
-          .setAutocomplete(true),
-      ),
-  )
-  .addSubcommand((subcommand) =>
-    subcommand
-      .setName('reroll')
-      .setDescription('Reroll a raffle that already has a winner')
-      .addStringOption((option) =>
-        option
-          .setName('raffle')
-          .setDescription('Picked raffle')
-          .setRequired(true)
-          .setAutocomplete(true),
-      ),
-  )
-  .addSubcommand((subcommand) =>
-    subcommand
-      .setName('entrants')
-      .setDescription('List entrants for a raffle')
-      .addStringOption((option) =>
-        option
-          .setName('raffle')
-          .setDescription('Raffle to inspect')
-          .setRequired(true)
-          .setAutocomplete(true),
-      ),
-  );
+  .addSubcommand(raffleAction('pick', 'Pick a winner for an active raffle', 'Active raffle'))
+  .addSubcommand(raffleAction('cancel', 'Cancel an active raffle', 'Active raffle'))
+  .addSubcommand(raffleAction('reroll', 'Reroll a raffle that already has a winner', 'Picked raffle'))
+  .addSubcommand(raffleAction('entrants', 'List entrants for a raffle', 'Raffle to inspect'));
 
 function createRaffle({
   title,
@@ -249,12 +217,14 @@ function makeRaffleId(messageId, raffle) {
   return raffle.guildId ? `${raffle.guildId}:${messageId}` : messageId;
 }
 
-async function loadRaffle(raffleId) {
-  const { messageId } = parseRaffleId(raffleId);
+async function loadRaffle(messageId) {
+  if (!messageId) return null;
   const cached = raffles.get(messageId);
   if (cached) return cached;
 
   const saved = await firestore.getRaffle(messageId);
+  // Another interaction may have loaded and changed this raffle during the read.
+  if (raffles.has(messageId)) return raffles.get(messageId);
   if (!saved) return null;
 
   const raffle = hydrateRaffle(saved);
@@ -270,7 +240,7 @@ function memberHasRole(member, roleId) {
   if (!member || !roleId) return false;
   const roles = member.roles;
   if (!roles) return false;
-  if (roles.cache?.has(roleId)) return true;
+  if (roles.cache?.has?.(roleId)) return true;
   if (typeof roles.has === 'function' && roles.has(roleId)) return true;
   if (Array.isArray(roles)) return roles.includes(roleId) || roles.some((role) => role?.id === roleId);
   if (Array.isArray(roles.cache)) return roles.cache.some((role) => role?.id === roleId || role === roleId);
@@ -299,16 +269,18 @@ function leaveRaffle(raffle, userId) {
   return { ok: true };
 }
 
+function closeRaffle(raffle, now) {
+  raffle.endedAt = now;
+  clearTimeout(raffle.timeout);
+  raffle.timeout = null;
+}
+
 function pickWinner(raffle, random = Math.random, now = Date.now(), { reroll = false } = {}) {
   if (raffle.canceledAt) return { ok: false, reason: 'canceled' };
   if (raffle.endedAt && !reroll) return { ok: false, reason: 'ended', winnerId: raffle.winnerId };
-  if (raffle.endedAt && reroll && !raffle.winnerId) return { ok: false, reason: 'no_winner' };
+  if (reroll && (!raffle.endedAt || !raffle.winnerId)) return { ok: false, reason: 'no_winner' };
 
-  raffle.endedAt = now;
-  if (raffle.timeout) {
-    clearTimeout(raffle.timeout);
-    raffle.timeout = null;
-  }
+  closeRaffle(raffle, now);
 
   let entrants = [...raffle.entrants.keys()];
   if (reroll && raffle.winnerId && entrants.length > 1) {
@@ -323,12 +295,8 @@ function pickWinner(raffle, random = Math.random, now = Date.now(), { reroll = f
 
 function cancelRaffle(raffle, now = Date.now()) {
   if (raffle.endedAt) return { ok: false, reason: 'ended' };
-  raffle.endedAt = now;
+  closeRaffle(raffle, now);
   raffle.canceledAt = now;
-  if (raffle.timeout) {
-    clearTimeout(raffle.timeout);
-    raffle.timeout = null;
-  }
   return { ok: true };
 }
 
@@ -451,15 +419,16 @@ async function announceWinner(message, winnerId, title) {
   });
 }
 
-async function endRaffle(message, raffle, { announce = true, reroll = false } = {}) {
-  const result = pickWinner(raffle, Math.random, Date.now(), { reroll });
+async function endRaffle(message, raffle, action = 'pick') {
+  const result = action === 'cancel'
+    ? cancelRaffle(raffle)
+    : pickWinner(raffle, Math.random, Date.now(), { reroll: action === 'reroll' });
+
+  // A draw without entrants still closes the raffle. A stale action changes nothing.
+  if (!result.ok && result.reason !== 'no_entrants') return result;
   await persistRaffle(message.id, raffle);
   await refreshRaffleMessage(message, raffle);
-
-  if (result.ok && announce) {
-    await announceWinner(message, result.winnerId, raffle.title);
-  }
-
+  if (result.winnerId) await announceWinner(message, result.winnerId, raffle.title);
   return result;
 }
 
@@ -474,19 +443,19 @@ function scheduleRaffleEnd(message, raffle) {
   }, Math.max(0, raffle.endsAt - Date.now()));
 }
 
-async function resumeActiveRaffles(client) {
+async function resumeActiveRaffles(guild) {
   const savedRaffles = await firestore.listActiveRaffles();
   let resumed = 0;
 
   for (const saved of savedRaffles) {
-    if (!saved.messageId || !saved.channelId) continue;
-    const raffle = hydrateRaffle(saved);
+    if (!saved.messageId || !saved.channelId || !isRaffleInGuild(saved, guild.id)) continue;
+    const raffle = raffles.get(saved.messageId) || hydrateRaffle(saved);
     raffles.set(saved.messageId, raffle);
 
-    if (!raffle.endsAt) continue;
+    if (!raffle.endsAt || raffle.endedAt) continue;
 
     try {
-      const channel = await client.channels.fetch(raffle.channelId);
+      const channel = await guild.channels.fetch(raffle.channelId);
       const message = await channel.messages.fetch(raffle.messageId);
       await refreshRaffleMessage(message, raffle);
       scheduleRaffleEnd(message, raffle);
@@ -505,16 +474,6 @@ function isRaffleInGuild(raffle, interactionGuildId, requestedGuildId = null) {
   return !raffle.guildId || raffle.guildId === interactionGuildId;
 }
 
-async function loadRaffleForInteraction(raffleId, interaction) {
-  const { guildId: requestedGuildId, messageId } = parseRaffleId(raffleId);
-  const raffle = await loadRaffle(raffleId);
-  if (!raffle) return { raffle: null, messageId, wrongGuild: false };
-  if (!isRaffleInGuild(raffle, interaction.guildId, requestedGuildId)) {
-    return { raffle: null, messageId, wrongGuild: true };
-  }
-  return { raffle, messageId, wrongGuild: false };
-}
-
 async function listKnownRaffles() {
   const persisted = await firestore.listRaffles();
   const byId = new Map();
@@ -530,12 +489,12 @@ async function listKnownRaffles() {
   return [...byId.entries()].map(([id, raffle]) => ({ id, raffle }));
 }
 
-function filterRafflesForAction(items, action) {
-  return items.filter(({ raffle }) => {
-    if (action === 'entrants') return true;
-    if (action === 'reroll') return !!raffle.endedAt && !!raffle.winnerId && !raffle.canceledAt;
-    return !raffle.endedAt && !raffle.canceledAt;
-  });
+function canUseRaffle(raffle, action) {
+  if (!raffle) return false;
+  if (action === 'entrants') return true;
+  if (raffle.canceledAt) return false;
+  if (action === 'reroll') return Boolean(raffle.endedAt && raffle.winnerId);
+  return (action === 'pick' || action === 'cancel') && !raffle.endedAt;
 }
 
 function formatRaffleChoice(id, raffle) {
@@ -544,30 +503,62 @@ function formatRaffleChoice(id, raffle) {
   return `${title} — ${raffleId}`.slice(0, 100);
 }
 
-async function fetchRaffleMessage(interaction, raffle) {
+async function execute(interaction) {
+  const action = interaction.options.getSubcommand();
+  if (action === 'create') return executeCreate(interaction);
+
+  await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+  const { guildId, messageId } = parseRaffleId(interaction.options.getString('raffle'));
+  const raffle = await loadRaffle(messageId);
+  if (raffle && !isRaffleInGuild(raffle, interaction.guildId, guildId)) {
+    return interaction.editReply({ content: 'That raffle belongs to another server.' });
+  }
+  if (!canUseRaffle(raffle, action)) {
+    const errors = {
+      entrants: 'That raffle could not be found.',
+      reroll: 'That raffle does not have a winner to reroll.',
+    };
+    return interaction.editReply({ content: errors[action] || 'That raffle is not active.' });
+  }
+  if (action === 'entrants') {
+    return interaction.editReply(buildRaffleReplyPayload(formatEntrantList(raffle)));
+  }
+
+  if (pendingActions.has(messageId)) {
+    return interaction.editReply({ content: 'Another action is already in progress for this raffle.' });
+  }
+  pendingActions.add(messageId);
   try {
-    const channelId = raffle.channelId || interaction.channelId;
-    const channel = await interaction.client.channels.fetch(channelId);
-    return await channel.messages.fetch(raffle.messageId);
-  } catch (err) {
-    const missing = new Error('Raffle message could not be found');
-    missing.code = 'RAFFLE_MESSAGE_NOT_FOUND';
-    missing.cause = err;
-    throw missing;
+    return await executeAction(interaction, raffle, action);
+  } finally {
+    pendingActions.delete(messageId);
   }
 }
 
-async function editMissingRaffleMessageReply(interaction) {
-  await interaction.editReply({ content: 'I could not find the original raffle message. It may have been deleted.' });
-}
+async function executeAction(interaction, raffle, action) {
+  let message;
+  try {
+    const channel = await interaction.guild.channels.fetch(raffle.channelId || interaction.channelId);
+    message = await channel.messages.fetch(raffle.messageId);
+  } catch {
+    return interaction.editReply({ content: 'I could not find the original raffle message. It may have been deleted.' });
+  }
 
-async function execute(interaction) {
-  const subcommand = interaction.options.getSubcommand();
-  if (subcommand === 'create') return executeCreate(interaction);
-  if (subcommand === 'pick') return executePick(interaction);
-  if (subcommand === 'cancel') return executeCancel(interaction);
-  if (subcommand === 'reroll') return executeReroll(interaction);
-  if (subcommand === 'entrants') return executeEntrants(interaction);
+  // The deadline may have fired while Discord was fetching the message.
+  const result = await endRaffle(message, raffle, action);
+  if (!result.ok) {
+    if (result.reason === 'no_entrants') {
+      return interaction.editReply({ content: 'Raffle ended with no entrants.' });
+    }
+    return interaction.editReply({ content: 'That raffle is not active.' });
+  }
+
+  const title = `**${raffle.title}**`;
+  if (action === 'cancel') {
+    return interaction.editReply(buildRaffleReplyPayload(`Canceled ${title}.`));
+  }
+  const label = action === 'reroll' ? 'Rerolled' : 'Picked winner for';
+  return interaction.editReply(buildRaffleReplyPayload(`${label} ${title}: <@${result.winnerId}>`));
 }
 
 async function executeCreate(interaction) {
@@ -606,116 +597,11 @@ async function executeCreate(interaction) {
   scheduleRaffleEnd(message, raffle);
 }
 
-async function executePick(interaction) {
-  await interaction.deferReply({ ephemeral: true });
-  const raffleId = interaction.options.getString('raffle');
-  const { raffle, wrongGuild } = await loadRaffleForInteraction(raffleId, interaction);
-  if (wrongGuild) {
-    await interaction.editReply({ content: 'That raffle belongs to another server.' });
-    return;
-  }
-  if (!raffle || raffle.endedAt || raffle.canceledAt) {
-    await interaction.editReply({ content: 'That raffle is not active.' });
-    return;
-  }
-
-  let message;
-  try {
-    message = await fetchRaffleMessage(interaction, raffle);
-  } catch (err) {
-    await editMissingRaffleMessageReply(interaction);
-    return;
-  }
-
-  const result = await endRaffle(message, raffle);
-  if (!result.ok && result.reason === 'no_entrants') {
-    await interaction.editReply({ content: 'Raffle ended with no entrants.' });
-    return;
-  }
-  await interaction.editReply(buildRaffleReplyPayload(`Picked winner for **${raffle.title}**: <@${result.winnerId}>`));
-}
-
-async function executeCancel(interaction) {
-  await interaction.deferReply({ ephemeral: true });
-  const raffleId = interaction.options.getString('raffle');
-  const { raffle, messageId, wrongGuild } = await loadRaffleForInteraction(raffleId, interaction);
-  if (wrongGuild) {
-    await interaction.editReply({ content: 'That raffle belongs to another server.' });
-    return;
-  }
-  if (!raffle || raffle.endedAt || raffle.canceledAt) {
-    await interaction.editReply({ content: 'That raffle is not active.' });
-    return;
-  }
-
-  let message;
-  try {
-    message = await fetchRaffleMessage(interaction, raffle);
-  } catch (err) {
-    await editMissingRaffleMessageReply(interaction);
-    return;
-  }
-
-  const result = cancelRaffle(raffle);
-  if (!result.ok) {
-    await interaction.editReply({ content: 'That raffle could not be canceled.' });
-    return;
-  }
-
-  await persistRaffle(messageId, raffle);
-  await refreshRaffleMessage(message, raffle);
-  await interaction.editReply(buildRaffleReplyPayload(`Canceled **${raffle.title}**.`));
-}
-
-async function executeReroll(interaction) {
-  await interaction.deferReply({ ephemeral: true });
-  const raffleId = interaction.options.getString('raffle');
-  const { raffle, wrongGuild } = await loadRaffleForInteraction(raffleId, interaction);
-  if (wrongGuild) {
-    await interaction.editReply({ content: 'That raffle belongs to another server.' });
-    return;
-  }
-  if (!raffle || !raffle.endedAt || !raffle.winnerId || raffle.canceledAt) {
-    await interaction.editReply({ content: 'That raffle does not have a winner to reroll.' });
-    return;
-  }
-
-  let message;
-  try {
-    message = await fetchRaffleMessage(interaction, raffle);
-  } catch (err) {
-    await editMissingRaffleMessageReply(interaction);
-    return;
-  }
-
-  const result = await endRaffle(message, raffle, { reroll: true });
-  if (!result.ok) {
-    await interaction.editReply({ content: 'Could not reroll this raffle.' });
-    return;
-  }
-  await interaction.editReply(buildRaffleReplyPayload(`Rerolled **${raffle.title}**: <@${result.winnerId}>`));
-}
-
-async function executeEntrants(interaction) {
-  await interaction.deferReply({ ephemeral: true });
-  const raffleId = interaction.options.getString('raffle');
-  const { raffle, wrongGuild } = await loadRaffleForInteraction(raffleId, interaction);
-  if (wrongGuild) {
-    await interaction.editReply({ content: 'That raffle belongs to another server.' });
-    return;
-  }
-  if (!raffle) {
-    await interaction.editReply({ content: 'That raffle could not be found.' });
-    return;
-  }
-
-  await interaction.editReply(buildRaffleReplyPayload(formatEntrantList(raffle)));
-}
-
 async function autocomplete(interaction) {
   const subcommand = interaction.options.getSubcommand();
   const focused = interaction.options.getFocused().toLowerCase();
-  const choices = filterRafflesForAction(await listKnownRaffles(), subcommand)
+  const choices = (await listKnownRaffles())
+    .filter(({ raffle }) => canUseRaffle(raffle, subcommand))
     .filter(({ raffle }) => !raffle.guildId || raffle.guildId === interaction.guildId)
     .filter(({ id, raffle }) => `${raffle.title || ''} ${makeRaffleId(id, raffle)}`.toLowerCase().includes(focused))
     .slice(0, 25)

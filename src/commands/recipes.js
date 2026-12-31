@@ -1,12 +1,14 @@
-const { SlashCommandBuilder, EmbedBuilder, ActionRowBuilder, ButtonBuilder, ButtonStyle, ChannelType, PermissionFlagsBits } = require('discord.js');
-const admin = require('firebase-admin');
+const { SlashCommandBuilder, EmbedBuilder, ActionRowBuilder, ButtonBuilder, ButtonStyle, ChannelType } = require('discord.js');
+const { fetchChannelMessages } = require('../utils/channelMessages');
+const { planRetag, writeRetags } = require('../recipes/retag');
 const firestore = require('../services/firestore');
 const { getConfig } = require('../config/config');
 const { extractTags, inferSource } = require('../recipes/extractors');
 const { generateRecipeTags } = require('../services/recipeTagger');
-
-// URL regex — matches http/https links (no g flag to avoid stateful .test() failures)
-const URL_REGEX = /https?:\/\/[^\s<>"')\]]+/i;
+const { canManageMessages } = require('../utils/permissions');
+const { isPublicChannel } = require('../utils/publicChannel');
+const { findStaffChannel } = require('../services/triage');
+const { recipeLink, serializeRecipe } = require('../recipes/public');
 
 const commandData = new SlashCommandBuilder()
   .setName('recipes')
@@ -86,12 +88,18 @@ const commandData = new SlashCommandBuilder()
           .setRequired(false),
       ));
 
+const DELETE_DENIED = 'You can only delete recipes you shared, or you need **Manage Messages** permission.';
+
+function canDeleteRecipe(interaction, recipe) {
+  return canManageMessages(interaction) || recipe.sharedBy?.some(s => s.id === interaction.user.id);
+}
+
 async function execute(interaction) {
   const sub = interaction.options.getSubcommand();
 
   // Mod-only subcommands require ManageMessages
   const modOnly = ['scrape', 'pending', 'approve-all', 'grab', 'approve', 'retag'];
-  if (modOnly.includes(sub) && !interaction.member.permissions.has(PermissionFlagsBits.ManageMessages)) {
+  if (modOnly.includes(sub) && !canManageMessages(interaction)) {
     return interaction.reply({ content: 'You need **Manage Messages** permission to use this command.', ephemeral: true });
   }
 
@@ -122,6 +130,9 @@ async function executeScrape(interaction) {
     });
   }
 
+  if (!isPublicChannel(channel)) {
+    return interaction.reply({ content: 'Only public channels and threads can be imported.', ephemeral: true });
+  }
   const autoApprove = interaction.options.getBoolean('auto-approve') ?? false;
 
   // Find the approval channel (only needed if not auto-approving)
@@ -130,185 +141,65 @@ async function executeScrape(interaction) {
     approvalChannel = findApprovalChannel(interaction.guild);
     if (!approvalChannel) {
       return interaction.reply({
-        content: 'Could not find a recipe approval channel. Set one with `/config set recipe_approval_channel <channel-name>` or create a #recipe-approval channel.\n\nOr use `auto-approve: true` to skip approval.',
+        content: 'Create a private #recipe-approval channel for staff. Set one with `/config set recipe_approval_channel <channel-name>`.',
         ephemeral: true,
       });
     }
   }
 
-  await interaction.deferReply();
-
-  // Pre-fetch all existing recipe data for fast duplicate & skip detection
-  const allExisting = await firestore.getAllRecipes(1000);
-  const existingUrls = new Set(allExisting.map(r => normalizeUrl(r.url)));
-  const existingCodes = new Set(allExisting.map(r => r.referCode).filter(Boolean));
-  // Track which threads and messages have already been scraped
-  const scrapedThreadIds = new Set(allExisting.map(r => r.threadId).filter(Boolean));
-  const scrapedMessageIds = new Set(allExisting.map(r => r.messageId).filter(Boolean));
+  await interaction.deferReply({ ephemeral: true });
 
   const maxMessages = interaction.options.getInteger('limit') || 100;
-  const stats = { found: 0, new: 0, duplicate: 0, skipped: 0, noLinks: 0, errored: 0 };
+  const isForum = channel.type === ChannelType.GuildForum;
+  const existing = await firestore.getAllRecipes(500);
+  const importRecipe = createRecipeImporter(existing, {
+    guildId: interaction.guild.id,
+    reviewer: autoApprove ? interaction.user : null,
+    approvalChannel,
+  });
+  const scraped = new Set(existing.map(r => isForum ? r.threadId : r.messageId).filter(Boolean));
+  const posts = isForum ? await fetchForumThreads(channel) : await fetchChannelMessages(channel, maxMessages);
+  const pending = posts.filter(post => !scraped.has(post.id));
+  const toScan = pending.slice(0, maxMessages);
+  const skipped = posts.length - pending.length;
+  const stats = { found: 0, new: 0, duplicate: 0, skipped, noLinks: 0, errored: 0 };
 
-  if (channel.type === ChannelType.GuildForum) {
-    // Forum channel — scrape each thread
-    const threads = [];
+  const unit = isForum ? 'post' : 'message';
+  const progressEmbed = processed => new EmbedBuilder()
+    .setTitle('Scraping Recipes...')
+    .setColor(0xf0c840)
+    .setDescription(
+      `Processing **${isForum ? '' : '#'}${channel.name}** — ${processed}/${toScan.length} new ${unit}s\n` +
+      buildProgressBar(Math.round(processed / Math.max(toScan.length, 1) * 100)) +
+      (skipped ? `\n_${skipped} already-scraped ${unit}${skipped !== 1 ? 's' : ''} skipped_` : '')
+    )
+    .setTimestamp();
 
+  await interaction.editReply({ embeds: [progressEmbed(0)] });
+  const progressInterval = isForum ? 5 : 10;
+  for (const [i, post] of toScan.entries()) {
     try {
-      const active = await channel.threads.fetchActive();
-      threads.push(...active.threads.values());
-    } catch (err) {
-      console.error('Failed to fetch active threads:', err.message);
-    }
-
-    try {
-      const archived = await channel.threads.fetchArchived({ limit: 100 });
-      threads.push(...archived.threads.values());
-    } catch (err) {
-      console.error('Failed to fetch archived threads:', err.message);
-    }
-
-    threads.sort((a, b) => b.createdTimestamp - a.createdTimestamp);
-
-    // Filter out already-scraped threads
-    const newThreads = threads.filter(t => !scrapedThreadIds.has(t.id));
-    const skippedCount = threads.length - newThreads.length;
-    stats.skipped += skippedCount;
-
-    const toScan = newThreads.slice(0, maxMessages);
-
-    const progressEmbed = (processed) => new EmbedBuilder()
-      .setTitle('Scraping Recipes...')
-      .setColor(0xf0c840)
-      .setDescription(
-        `Processing **${channel.name}** — ${processed}/${toScan.length} new posts\n` +
-        `${buildProgressBar(Math.round((processed / Math.max(toScan.length, 1)) * 100))}` +
-        (skippedCount > 0 ? `\n_${skippedCount} already-scraped post${skippedCount !== 1 ? 's' : ''} skipped_` : '')
-      )
-      .setTimestamp();
-
-    await interaction.editReply({ embeds: [progressEmbed(0)] });
-
-    for (let i = 0; i < toScan.length; i++) {
-      const thread = toScan[i];
-      try {
-        const result = await scrapeThreadForRecipes(thread, channel);
-        stats.found += result.links.length;
-
-        for (const recipe of result.links) {
-          // Duplicate detection: check URL and refer code
-          if (isDuplicateRecipe(recipe.url, recipe.referCode, existingUrls, existingCodes)) {
-            stats.duplicate++;
-            continue;
-          }
-
-          // Mark as approved or pending
-          recipe.status = autoApprove ? 'approved' : 'pending';
-          if (autoApprove) {
-            recipe.reviewedBy = interaction.user.username;
-            recipe.reviewedById = interaction.user.id;
-          }
-          const saved = await firestore.saveRecipe(recipe);
-          stats.new++;
-
-          // Track for future duplicate checks within this scrape
-          existingUrls.add(normalizeUrl(recipe.url));
-          if (recipe.referCode) existingCodes.add(recipe.referCode);
-
-          // Post approval embed if not auto-approving
-          if (!autoApprove && approvalChannel) {
-            await postApprovalEmbed(approvalChannel, recipe, saved.id);
-          }
+      const messages = isForum ? await fetchRecipeMessages(post) : [post];
+      const context = isForum
+        ? { channel, thread: post, forumTags: getForumTags(post, channel) }
+        : { channel };
+      const before = stats.found;
+      for (const msg of messages) {
+        for (const url of extractLinks(msg.content)) {
+          stats.found++;
+          const recipe = await importRecipe(url, msg, context);
+          if (recipe) stats.new++;
+          else stats.duplicate++;
         }
-
-        if (result.links.length === 0) stats.noLinks++;
-      } catch (err) {
-        console.error(`Recipe scrape error (${thread.name}):`, err.message);
-        stats.errored++;
       }
-
-      if ((i + 1) % 5 === 0 || i === toScan.length - 1) {
-        try { await interaction.editReply({ embeds: [progressEmbed(i + 1)] }); } catch {}
-      }
+      if (stats.found === before) stats.noLinks++;
+    } catch (err) {
+      console.error(`Recipe scrape error (${post.id}):`, err.message);
+      stats.errored++;
     }
 
-  } else {
-    // Text channel — scrape messages directly
-    const allMessages = await fetchChannelMessages(channel, maxMessages);
-
-    // Filter out already-scraped messages
-    const newMessages = allMessages.filter(m => !scrapedMessageIds.has(m.id));
-    const msgSkipped = allMessages.length - newMessages.length;
-    stats.skipped += msgSkipped;
-
-    const progressEmbed = (processed) => new EmbedBuilder()
-      .setTitle('Scraping Recipes...')
-      .setColor(0xf0c840)
-      .setDescription(
-        `Processing **#${channel.name}** — ${processed}/${newMessages.length} new messages\n` +
-        `${buildProgressBar(Math.round((processed / Math.max(newMessages.length, 1)) * 100))}` +
-        (msgSkipped > 0 ? `\n_${msgSkipped} already-scraped message${msgSkipped !== 1 ? 's' : ''} skipped_` : '')
-      )
-      .setTimestamp();
-
-    await interaction.editReply({ embeds: [progressEmbed(0)] });
-
-    for (let i = 0; i < newMessages.length; i++) {
-      const msg = newMessages[i];
-      try {
-        const links = extractLinks(msg.content);
-        stats.found += links.length;
-
-        for (const url of links) {
-          const referCode = getPokeCode(url);
-
-          // Duplicate detection
-          if (isDuplicateRecipe(url, referCode, existingUrls, existingCodes)) {
-            stats.duplicate++;
-            continue;
-          }
-
-          const recipeTitle = extractTitleFromMessage(msg.content, url);
-          const recipeSource = inferSource(url);
-          const recipeDescription = cleanDescription(msg.content, url);
-          const recipe = {
-            url,
-            title: recipeTitle,
-            description: recipeDescription,
-            referCode,
-            sharedBy: [{ id: msg.author.id, name: msg.author.username, sharedAt: msg.createdAt.toISOString() }],
-            channelId: channel.id,
-            channelName: channel.name,
-            guildId: interaction.guild.id,
-            messageId: msg.id,
-            source: recipeSource,
-            tags: await generateRecipeTags({ title: recipeTitle, description: recipeDescription, url, source: recipeSource }),
-            status: autoApprove ? 'approved' : 'pending',
-          };
-
-          if (autoApprove) {
-            recipe.reviewedBy = interaction.user.username;
-            recipe.reviewedById = interaction.user.id;
-          }
-
-          const saved = await firestore.saveRecipe(recipe);
-          stats.new++;
-
-          existingUrls.add(normalizeUrl(url));
-          if (referCode) existingCodes.add(referCode);
-
-          if (!autoApprove && approvalChannel) {
-            await postApprovalEmbed(approvalChannel, recipe, saved.id);
-          }
-        }
-
-        if (links.length === 0) stats.noLinks++;
-      } catch (err) {
-        stats.errored++;
-      }
-
-      if ((i + 1) % 10 === 0 || i === newMessages.length - 1) {
-        try { await interaction.editReply({ embeds: [progressEmbed(i + 1)] }); } catch {}
-      }
+    if ((i + 1) % progressInterval === 0 || i === toScan.length - 1) {
+      await interaction.editReply({ embeds: [progressEmbed(i + 1)] }).catch(() => {});
     }
   }
 
@@ -337,15 +228,24 @@ async function executeScrape(interaction) {
 
 // --- LIST ---
 
+function recipePageUrl() {
+  const base = process.env.DASHBOARD_URL;
+  if (!base || !URL.canParse(base)) return null;
+  const { origin, pathname, protocol } = new URL(base);
+  if (protocol !== 'https:' && protocol !== 'http:') return null;
+  const path = pathname.replace(/\/+$/, '');
+  return origin + (path.endsWith('/recipes') ? path : `${path}/recipes`);
+}
+
 async function executeList(interaction) {
   await interaction.deferReply({ ephemeral: true });
 
-  const recipes = await firestore.getApprovedRecipes(25);
+  const recipes = (await firestore.getApprovedRecipes(25)).map(serializeRecipe).filter(Boolean);
   if (recipes.length === 0) {
     return interaction.editReply('No approved recipes yet! Use `/recipes scrape` to import from #show-and-tell, then approve them.');
   }
 
-  const dashboardUrl = process.env.DASHBOARD_URL || 'http://localhost:3000';
+  const pageUrl = recipePageUrl();
   const lines = recipes.slice(0, 20).map((r, i) => {
     const shares = r.shareCount > 1 ? ` (${r.shareCount} shares)` : '';
     const src = r.source ? ` \`${r.source}\`` : '';
@@ -356,9 +256,9 @@ async function executeList(interaction) {
     .setTitle('Community Recipes')
     .setColor(0xf0c840)
     .setDescription(lines.join('\n'))
-    .addFields({ name: 'Full Collection', value: `[View all recipes on the web](${dashboardUrl}/recipes)` })
     .setFooter({ text: `${recipes.length} approved recipes` })
     .setTimestamp();
+  if (pageUrl) embed.addFields({ name: 'Full Collection', value: `[View all recipes on the web](${pageUrl})` });
 
   return interaction.editReply({ embeds: [embed] });
 }
@@ -366,12 +266,12 @@ async function executeList(interaction) {
 // --- ADD ---
 
 async function executeAdd(interaction) {
-  const url = interaction.options.getString('url').trim();
+  const url = recipeLink(interaction.options.getString('url').trim())?.url.href;
   const title = interaction.options.getString('title') || null;
   const tagsRaw = interaction.options.getString('tags') || '';
 
-  if (!URL_REGEX.test(url)) {
-    return interaction.reply({ content: 'That doesn\'t look like a valid URL.', ephemeral: true });
+  if (!url) {
+    return interaction.reply({ content: 'Use a share link from a supported recipe site, such as Poke, GitHub or Google Docs.', ephemeral: true });
   }
 
   // Check if already exists
@@ -387,16 +287,16 @@ async function executeAdd(interaction) {
   const approvalChannel = findApprovalChannel(interaction.guild);
   if (!approvalChannel) {
     return interaction.reply({
-      content: 'Could not find a recipe approval channel. Set one with `/config set recipe_approval_channel <channel-name>`.',
+      content: 'Create a private #recipe-approval channel for staff. Set one with `/config set recipe_approval_channel <channel-name>`.',
       ephemeral: true,
     });
   }
 
-  await interaction.deferReply();
+  await interaction.deferReply({ ephemeral: true });
 
   const recipe = {
     url,
-    title: title || await fetchPageTitle(url) || extractTitleFromUrl(url),
+    title: title || extractTitleFromUrl(url),
     description: null,
     referCode: getPokeCode(url),
     sharedBy: [{ id: interaction.user.id, name: interaction.user.username, sharedAt: new Date().toISOString() }],
@@ -410,6 +310,7 @@ async function executeAdd(interaction) {
   };
 
   const saved = await firestore.saveRecipe(recipe);
+  if (saved.updated) return interaction.editReply('This recipe already exists.');
   await postApprovalEmbed(approvalChannel, recipe, saved.id);
 
   const embed = new EmbedBuilder()
@@ -417,7 +318,7 @@ async function executeAdd(interaction) {
     .setColor(0xf0c840)
     .setDescription(
       `[${recipe.title || url}](${url})\n\n` +
-      `Your recipe has been sent to ${approvalChannel} for review. It will appear on the recipe page once approved.`
+      `Your recipe is awaiting staff review. It will appear on the recipe page once approved.`
     )
     .addFields(
       { name: 'Source', value: recipe.source || 'Unknown', inline: true },
@@ -461,7 +362,7 @@ async function executePending(interaction) {
 // --- APPROVE ALL ---
 
 async function executeApproveAll(interaction) {
-  await interaction.deferReply();
+  await interaction.deferReply({ ephemeral: true });
 
   const pending = await firestore.getPendingRecipes(500);
   if (pending.length === 0) {
@@ -504,109 +405,34 @@ async function executeGrab(interaction) {
     });
   }
 
+  if (!isPublicChannel(channel)) {
+    return interaction.reply({ content: 'Only public channels and threads can be imported.', ephemeral: true });
+  }
   const autoApprove = interaction.options.getBoolean('auto-approve') ?? false;
 
-  await interaction.deferReply();
+  await interaction.deferReply({ ephemeral: true });
 
-  // Pre-fetch existing for duplicate detection
-  const allExisting = await firestore.getAllRecipes(1000);
-  const existingUrls = new Set(allExisting.map(r => normalizeUrl(r.url)));
-  const existingCodes = new Set(allExisting.map(r => r.referCode).filter(Boolean));
-
-  // Scrape messages from this thread
-  let allMessages = [];
-  let lastId;
-  while (true) {
-    const batch = await channel.messages.fetch({ limit: 100, ...(lastId && { before: lastId }) });
-    if (batch.size === 0) break;
-    allMessages.push(...batch.values());
-    lastId = batch.last().id;
-    if (batch.size < 100) break;
-  }
-  allMessages.sort((a, b) => a.createdTimestamp - b.createdTimestamp);
-
-  // Also get starter message
-  let starterMessage = null;
-  try { starterMessage = await channel.fetchStarterMessage(); } catch {}
-  if (starterMessage) allMessages.unshift(starterMessage);
-
-  // Deduplicate by message ID
-  const seen = new Set();
-  allMessages = allMessages.filter(m => {
-    if (seen.has(m.id)) return false;
-    seen.add(m.id);
-    return true;
+  const importRecipe = createRecipeImporter(await firestore.getAllRecipes(500), {
+    guildId: interaction.guild.id,
+    reviewer: autoApprove ? interaction.user : null,
+    approvalChannel: autoApprove ? null : findApprovalChannel(interaction.guild),
   });
 
-  // Extract all links from non-bot messages, capped at 50 per invocation
   const MAX_URLS_PER_GRAB = 50;
-  const allUrls = [];
-  const urlToMsg = new Map();
-  for (const msg of allMessages) {
-    if (msg.author.bot) continue;
-    for (const url of extractLinks(msg.content)) {
-      allUrls.push(url);
-      urlToMsg.set(url, msg);
-    }
-  }
-  const truncatedUrls = allUrls.slice(0, MAX_URLS_PER_GRAB);
-  const truncated = allUrls.length > MAX_URLS_PER_GRAB;
-
   const recipes = [];
-  const stats = { found: allUrls.length, new: 0, duplicate: 0 };
-
-  for (const url of truncatedUrls) {
-    const msg = urlToMsg.get(url);
-    const referCode = getPokeCode(url);
-
-    if (isDuplicateRecipe(url, referCode, existingUrls, existingCodes)) {
-      stats.duplicate++;
-      continue;
-    }
-
-    // Try to get a good title
-    let title = channel.name || extractTitleFromMessage(msg.content, url);
-    if (isPokeLink(url) && title === extractTitleFromUrl(url)) {
-      const fetched = await fetchPageTitle(url);
-      if (fetched) title = fetched;
-    }
-
-    const grabSource = inferSource(url);
-    const grabDescription = cleanDescription(msg.content, url);
-    const recipe = {
-      url,
-      title,
-      description: grabDescription,
-      referCode,
-      sharedBy: [{ id: msg.author.id, name: msg.author.username, sharedAt: msg.createdAt.toISOString() }],
-      channelId: channel.parentId || channel.id,
-      channelName: channel.parent?.name || channel.name,
-      guildId: interaction.guild.id,
-      threadId: channel.id,
-      messageId: msg.id,
-      source: grabSource,
-      tags: await generateRecipeTags({ title, description: grabDescription, url, source: grabSource }),
-      status: autoApprove ? 'approved' : 'pending',
-    };
-
-    if (autoApprove) {
-      recipe.reviewedBy = interaction.user.username;
-      recipe.reviewedById = interaction.user.id;
-    }
-
-    const saved = await firestore.saveRecipe(recipe);
-    stats.new++;
-    recipes.push({ ...recipe, id: saved.id });
-
-    existingUrls.add(normalizeUrl(url));
-    if (referCode) existingCodes.add(referCode);
-
-    // Post approval embed if not auto-approving
-    if (!autoApprove) {
-      const approvalChannel = findApprovalChannel(interaction.guild);
-      if (approvalChannel) {
-        await postApprovalEmbed(approvalChannel, recipe, saved.id);
+  const stats = { found: 0, duplicate: 0 };
+  let truncated = false;
+  for (const msg of await fetchRecipeMessages(channel)) {
+    for (const url of extractLinks(msg.content)) {
+      stats.found++;
+      // Count only new links against the limit so a second grab can make progress.
+      if (recipes.length >= MAX_URLS_PER_GRAB) {
+        truncated = true;
+        continue;
       }
+      const recipe = await importRecipe(url, msg, { channel: channel.parent || channel, thread: channel });
+      if (recipe) recipes.push(recipe);
+      else stats.duplicate++;
     }
   }
 
@@ -614,10 +440,10 @@ async function executeGrab(interaction) {
     return interaction.editReply('No links found in this thread.');
   }
 
-  const statusText = autoApprove ? 'live on the website' : 'sent for approval';
-  const dashboardUrl = process.env.DASHBOARD_URL || 'https://pokedex-recipes.vercel.app';
+  const statusText = autoApprove ? 'approved' : 'pending review';
+  const pageUrl = recipePageUrl();
   const truncationNote = truncated
-    ? `\n_(truncated to first ${MAX_URLS_PER_GRAB} of ${stats.found} URLs — run again to process the rest)_`
+    ? `\n_(limited to ${MAX_URLS_PER_GRAB} new recipes — run again to process the rest)_`
     : '';
 
   const embed = new EmbedBuilder()
@@ -625,7 +451,7 @@ async function executeGrab(interaction) {
     .setColor(autoApprove ? 0x2ecc71 : 0xf0c840)
     .setDescription(`Found **${stats.found}** link${stats.found !== 1 ? 's' : ''} in this thread.${truncationNote}`)
     .addFields(
-      { name: autoApprove ? 'Published' : 'Pending Approval', value: `${stats.new}`, inline: true },
+      { name: autoApprove ? 'Published' : 'Pending Approval', value: `${recipes.length}`, inline: true },
       { name: 'Duplicates', value: `${stats.duplicate}`, inline: true },
     )
     .setTimestamp();
@@ -640,8 +466,8 @@ async function executeGrab(interaction) {
     embed.addFields({ name: `Recipes (${statusText})`, value: lines.join('\n').slice(0, 1024) });
   }
 
-  if (autoApprove) {
-    embed.addFields({ name: 'Recipe Page', value: `[View on website](${dashboardUrl})` });
+  if (autoApprove && pageUrl) {
+    embed.addFields({ name: 'Recipe Page', value: `[View on website](${pageUrl})` });
   }
 
   return interaction.editReply({ embeds: [embed] });
@@ -652,7 +478,7 @@ async function executeGrab(interaction) {
 async function executeApprove(interaction) {
   const recipeId = interaction.options.getString('id').trim();
 
-  await interaction.deferReply();
+  await interaction.deferReply({ ephemeral: true });
 
   const recipe = await firestore.getRecipeById(recipeId);
   if (!recipe) {
@@ -694,12 +520,8 @@ async function executeDelete(interaction) {
     return interaction.editReply('Recipe not found.');
   }
 
-  // Permission check: OP or mod
-  const isOP = recipe.sharedBy?.some(s => s.id === interaction.user.id);
-  const isMod = interaction.member.permissions.has(PermissionFlagsBits.ManageMessages);
-
-  if (!isOP && !isMod) {
-    return interaction.editReply('You can only delete recipes you shared, or you need **Manage Messages** permission.');
+  if (!canDeleteRecipe(interaction, recipe)) {
+    return interaction.editReply(DELETE_DENIED);
   }
 
   await firestore.deleteRecipe(recipeId);
@@ -728,37 +550,12 @@ async function executeRetag(interaction) {
   await interaction.editReply({ content: `⏳ ${preview ? 'Previewing' : 'Retagging'} ${total} recipes via OpenRouter...` });
 
   const changes = [];
-  // Update at least every 20 recipes, but no more than every 10% — pick the
-  // smaller interval so users see progress move.
   const progressInterval = Math.max(1, Math.min(20, Math.floor(total / 10)));
   let processed = 0;
 
   for (const recipe of recipes) {
-    // Compute new source and tags via AI
-    const newSource = recipe.url ? inferSource(recipe.url) : null;
-    let newTags;
-    try {
-      newTags = await generateRecipeTags({
-        title: recipe.title,
-        description: recipe.description,
-        url: recipe.url,
-        source: newSource,
-      });
-    } catch (err) {
-      console.error(`[retag] failed to tag recipe ${recipe.id}:`, err);
-      newTags = [...(recipe.tags || [])].sort(); // keep existing on failure
-    }
-
-    // Rate limiting is handled inside generateRecipeTags via throttledFetch
-
-    const oldTagsSorted = [...(recipe.tags || [])].sort();
-    const oldSource = recipe.source ?? null;
-    const tagsChanged = JSON.stringify(oldTagsSorted) !== JSON.stringify(newTags);
-    const sourceChanged = oldSource !== newSource;
-
-    if (tagsChanged || sourceChanged) {
-      changes.push({ id: recipe.id, newTags, newSource, oldTags: oldTagsSorted, oldSource });
-    }
+    const change = await planRetag(recipe.id, recipe);
+    if (change) changes.push(change);
 
     processed++;
     if (processed % progressInterval === 0) {
@@ -770,40 +567,18 @@ async function executeRetag(interaction) {
 
   if (preview) {
     // Just report what would change — no writes
-    const sample = changes.slice(0, 5).map((c) =>
-      `• \`${c.id.slice(0, 8)}\`: ${JSON.stringify(c.oldTags)} → ${JSON.stringify(c.newTags)}`
-    ).join('\n');
+    const sample = changes.slice(0, 5).map(c => {
+      const fields = [];
+      if (c.oldSource !== c.newSource) fields.push(`${c.oldSource || '?'} → ${c.newSource || '?'}`);
+      if (c.tagsChanged) fields.push(`${JSON.stringify(c.oldTags)} → ${JSON.stringify(c.newTags)}`);
+      return `• \`${c.id.slice(0, 8)}\`: ${fields.join(', ')}`;
+    }).join('\n').slice(0, 1750);
     return interaction.editReply({
       content: `🔍 **Preview**: ${changes.length} of ${total} recipes would change.\n${sample}\n\nRun \`/recipes retag preview:false\` to apply.`,
     });
   }
 
-  // Write phase: batch commits of 500
-  const db = admin.firestore();
-  const BATCH_SIZE = 500;
-  let succeeded = 0;
-  let failed = 0;
-
-  for (let i = 0; i < changes.length; i += BATCH_SIZE) {
-    const slice = changes.slice(i, i + BATCH_SIZE);
-    const batch = db.batch();
-    for (const change of slice) {
-      const ref = db.collection('recipes').doc(change.id);
-      batch.update(ref, {
-        tags: change.newTags,
-        source: change.newSource,
-        updatedAt: admin.firestore.FieldValue.serverTimestamp(),
-      });
-    }
-    try {
-      await batch.commit();
-      succeeded += slice.length;
-    } catch (err) {
-      console.error(`[retag] batch ${i / BATCH_SIZE + 1} failed:`, err);
-      failed += slice.length;
-    }
-  }
-
+  const { succeeded, failed } = await writeRetags(changes);
   const summary = failed > 0
     ? `⚠️ Retagged ${succeeded} of ${changes.length} changed recipes (${failed} failed — see logs). Scanned ${total} total.`
     : `✅ Retagged ${succeeded} of ${total} recipes (${total - changes.length} already correct).`;
@@ -819,6 +594,7 @@ async function autocomplete(interaction) {
 
   try {
     if (sub === 'approve') {
+      if (!canManageMessages(interaction)) return interaction.respond([]);
       const pending = await firestore.getPendingRecipes(50);
       const filtered = pending
         .filter(r =>
@@ -835,13 +611,8 @@ async function autocomplete(interaction) {
       await interaction.respond(filtered);
     } else if (sub === 'delete') {
       const allRecipes = await firestore.getAllRecipes(200);
-      const isMod = interaction.member.permissions.has(PermissionFlagsBits.ManageMessages);
-
-      const visible = isMod
-        ? allRecipes
-        : allRecipes.filter(r => r.sharedBy?.some(s => s.id === interaction.user.id));
-
-      const filtered = visible
+      const filtered = allRecipes
+        .filter(recipe => canDeleteRecipe(interaction, recipe))
         .filter(r =>
           r.id.toLowerCase().includes(focused) ||
           (r.title || '').toLowerCase().includes(focused) ||
@@ -888,221 +659,153 @@ async function postApprovalEmbed(channel, recipe, recipeId) {
     embed.addFields({ name: 'Description', value: recipe.description.slice(0, 200) });
   }
 
-  const row = new ActionRowBuilder().addComponents(
-    new ButtonBuilder()
-      .setCustomId(`recipe_approve_${recipeId}`)
-      .setLabel('Approve')
-      .setStyle(ButtonStyle.Success)
-      .setEmoji('✅'),
-    new ButtonBuilder()
-      .setCustomId(`recipe_decline_${recipeId}`)
-      .setLabel('Decline')
-      .setStyle(ButtonStyle.Danger)
-      .setEmoji('❌'),
-    new ButtonBuilder()
-      .setCustomId(`recipe_delete_${recipeId}`)
-      .setLabel('Delete')
-      .setStyle(ButtonStyle.Secondary)
-      .setEmoji('🗑️'),
-  );
-
   try {
-    await channel.send({ embeds: [embed], components: [row] });
+    await channel.send({ embeds: [embed], components: [approvalButtons(recipeId)] });
   } catch (err) {
     console.error('Failed to post recipe approval embed:', err.message);
   }
 }
 
-/**
- * Handle recipe approval/decline button clicks.
- * Called from index.js button handler.
- */
+const DECISIONS = {
+  approve: { label: 'Approve', result: 'Approved', emoji: '✅', style: ButtonStyle.Success, color: 0x2ecc71 },
+  decline: { label: 'Decline', result: 'Declined', emoji: '❌', style: ButtonStyle.Danger, color: 0xf43f5e },
+  delete: { label: 'Delete', result: 'Deleted', emoji: '🗑️', style: ButtonStyle.Secondary, color: 0x95a5a6 },
+};
+
+function approvalButtons(recipeId, disabled = false) {
+  return new ActionRowBuilder().addComponents(
+    Object.entries(DECISIONS).map(([action, { label, style, emoji }]) =>
+      new ButtonBuilder()
+        .setCustomId(`recipe_${action}_${recipeId}`)
+        .setLabel(label)
+        .setStyle(style)
+        .setEmoji(emoji)
+        .setDisabled(disabled)
+    )
+  );
+}
+
 async function handleRecipeButton(interaction) {
-  const { customId } = interaction;
-  const isApprove = customId.startsWith('recipe_approve_');
-  const isDelete = customId.startsWith('recipe_delete_');
-  const prefix = isDelete ? 'recipe_delete_' : isApprove ? 'recipe_approve_' : 'recipe_decline_';
-  const recipeId = customId.slice(prefix.length);
-
-  if (isDelete) {
-    const recipe = await firestore.getRecipeById(recipeId);
-    if (!recipe) {
-      return interaction.reply({ content: 'Recipe not found.', ephemeral: true });
-    }
-    await firestore.deleteRecipe(recipeId);
-
-    const embed = EmbedBuilder.from(interaction.message.embeds[0]);
-    embed.setTitle('🗑️ Recipe Deleted');
-    embed.setColor(0x95a5a6);
-    embed.addFields({
-      name: 'Deleted By',
-      value: `${interaction.user.username} — <t:${Math.floor(Date.now() / 1000)}:R>`,
-    });
-
-    const disabledRow = new ActionRowBuilder().addComponents(
-      new ButtonBuilder()
-        .setCustomId(`recipe_approve_${recipeId}`)
-        .setLabel('Approve')
-        .setStyle(ButtonStyle.Success)
-        .setEmoji('✅')
-        .setDisabled(true),
-      new ButtonBuilder()
-        .setCustomId(`recipe_decline_${recipeId}`)
-        .setLabel('Decline')
-        .setStyle(ButtonStyle.Danger)
-        .setEmoji('❌')
-        .setDisabled(true),
-      new ButtonBuilder()
-        .setCustomId(`recipe_delete_${recipeId}`)
-        .setLabel('Delete')
-        .setStyle(ButtonStyle.Secondary)
-        .setEmoji('🗑️')
-        .setDisabled(true),
-    );
-
-    return interaction.update({ embeds: [embed], components: [disabledRow] });
+  const match = /^recipe_(approve|decline|delete)_(.+)$/.exec(interaction.customId);
+  if (!match) return interaction.reply({ content: 'Unknown recipe action.', ephemeral: true });
+  const [, action, recipeId] = match;
+  if (action !== 'delete' && !canManageMessages(interaction)) {
+    return interaction.reply({ content: 'You need **Manage Messages** permission to approve or decline recipes.', ephemeral: true });
   }
 
   const recipe = await firestore.getRecipeById(recipeId);
-  if (!recipe) {
-    return interaction.reply({ content: 'Recipe not found.', ephemeral: true });
-  }
+  if (!recipe) return interaction.reply({ content: 'Recipe not found.', ephemeral: true });
 
-  if (recipe.status !== 'pending') {
-    return interaction.reply({ content: `This recipe has already been **${recipe.status}**.`, ephemeral: true });
-  }
-
-  const newStatus = isApprove ? 'approved' : 'declined';
-  await firestore.updateRecipeStatus(recipeId, newStatus, interaction.user.id, interaction.user.username);
-
-  // Update the embed
-  const embed = EmbedBuilder.from(interaction.message.embeds[0]);
-
-  if (isApprove) {
-    embed.setTitle('✅ Recipe Approved');
-    embed.setColor(0x2ecc71);
-    embed.addFields({
-      name: 'Approved By',
-      value: `${interaction.user.username} — <t:${Math.floor(Date.now() / 1000)}:R>`,
-    });
+  const { result, emoji, color } = DECISIONS[action];
+  if (action === 'delete') {
+    if (!canDeleteRecipe(interaction, recipe)) {
+      return interaction.reply({ content: DELETE_DENIED, ephemeral: true });
+    }
+    await firestore.deleteRecipe(recipeId);
   } else {
-    embed.setTitle('❌ Recipe Declined');
-    embed.setColor(0xf43f5e);
-    embed.addFields({
-      name: 'Declined By',
-      value: `${interaction.user.username} — <t:${Math.floor(Date.now() / 1000)}:R>`,
-    });
+    if (recipe.status !== 'pending') {
+      return interaction.reply({ content: `This recipe has already been **${recipe.status}**.`, ephemeral: true });
+    }
+    await firestore.updateRecipeStatus(recipeId, result.toLowerCase(), interaction.user.id, interaction.user.username);
   }
 
-  // Disable buttons
-  const disabledRow = new ActionRowBuilder().addComponents(
-    new ButtonBuilder()
-      .setCustomId(`recipe_approve_${recipeId}`)
-      .setLabel('Approve')
-      .setStyle(ButtonStyle.Success)
-      .setEmoji('✅')
-      .setDisabled(true),
-    new ButtonBuilder()
-      .setCustomId(`recipe_decline_${recipeId}`)
-      .setLabel('Decline')
-      .setStyle(ButtonStyle.Danger)
-      .setEmoji('❌')
-      .setDisabled(true),
-    new ButtonBuilder()
-      .setCustomId(`recipe_delete_${recipeId}`)
-      .setLabel('Delete')
-      .setStyle(ButtonStyle.Secondary)
-      .setEmoji('🗑️')
-      .setDisabled(true),
-  );
-
-  await interaction.update({ embeds: [embed], components: [disabledRow] });
+  const embed = EmbedBuilder.from(interaction.message.embeds[0])
+    .setTitle(`${emoji} Recipe ${result}`)
+    .setColor(color)
+    .addFields({
+      name: `${result} By`,
+      value: `${interaction.user.username} — <t:${Math.floor(Date.now() / 1000)}:R>`,
+    });
+  return interaction.update({ embeds: [embed], components: [approvalButtons(recipeId, true)] });
 }
 
 // --- Helpers ---
 
 function findApprovalChannel(guild) {
   const configName = getConfig('recipe_approval_channel') || 'recipe-approval';
-  return guild.channels.cache.find(ch =>
-    ch.isTextBased() && !ch.isThread() &&
-    (ch.name === configName || ch.name.toLowerCase().includes(configName.toLowerCase()))
-  );
+  return findStaffChannel(guild, configName);
 }
 
-async function scrapeThreadForRecipes(thread, forumChannel) {
-  const links = [];
-  let allMessages = [];
-  let lastId;
-
-  while (true) {
-    const batch = await thread.messages.fetch({ limit: 100, ...(lastId && { before: lastId }) });
-    if (batch.size === 0) break;
-    allMessages.push(...batch.values());
-    lastId = batch.last().id;
-    if (batch.size < 100) break;
+async function fetchForumThreads(channel) {
+  const threads = [];
+  try {
+    const active = await channel.threads.fetchActive();
+    threads.push(...active.threads.values());
+  } catch (err) {
+    console.error('Failed to fetch active threads:', err.message);
   }
+  try {
+    const archived = await channel.threads.fetchArchived({ limit: 100 });
+    threads.push(...archived.threads.values());
+  } catch (err) {
+    console.error('Failed to fetch archived threads:', err.message);
+  }
+  return threads.sort((a, b) => b.createdTimestamp - a.createdTimestamp);
+}
 
-  allMessages.sort((a, b) => a.createdTimestamp - b.createdTimestamp);
-
-  let starterMessage = null;
-  try { starterMessage = await thread.fetchStarterMessage(); } catch {}
-  if (starterMessage) allMessages.unshift(starterMessage);
-
-  // Deduplicate messages by ID
+async function fetchRecipeMessages(thread) {
+  const messages = await fetchChannelMessages(thread);
+  // The starter can be missing from the channel history, or already included.
+  const starter = await thread.fetchStarterMessage().catch(() => null);
+  if (starter) messages.unshift(starter);
   const seen = new Set();
-  allMessages = allMessages.filter(m => {
-    if (seen.has(m.id)) return false;
-    seen.add(m.id);
+  return messages.filter(msg => {
+    if (msg.author.bot || seen.has(msg.id)) return false;
+    seen.add(msg.id);
     return true;
   });
+}
 
-  // Resolve forum tags
-  const availableTags = forumChannel.availableTags || [];
-  const forumTags = (thread.appliedTags || []).map(tagId => {
-    const tag = availableTags.find(t => t.id === tagId);
-    return tag?.name?.toLowerCase() || null;
-  }).filter(Boolean);
+function getForumTags(thread, forumChannel) {
+  return (thread.appliedTags || [])
+    .map(id => forumChannel.availableTags?.find(tag => tag.id === id)?.name?.toLowerCase())
+    .filter(Boolean);
+}
 
-  for (const msg of allMessages) {
-    if (msg.author.bot) continue;
-    const urls = extractLinks(msg.content);
-    for (const url of urls) {
-      // Try to scrape page title for poke.com links
-      let title = thread.name || extractTitleFromMessage(msg.content, url);
-      if (isPokeLink(url) && title === extractTitleFromUrl(url)) {
-        const fetched = await fetchPageTitle(url);
-        if (fetched) title = fetched;
-      }
+// One duplicate index per scrape. Avoid AI calls for links we've already seen.
+function createRecipeImporter(existing, { guildId, reviewer, approvalChannel }) {
+  const urls = new Set(existing.filter(r => r.url).map(r => normalizeUrl(r.url)));
+  const codes = new Set(existing.map(r => r.referCode).filter(Boolean));
 
-      const scrapeSource = inferSource(url);
-      const scrapeDescription = cleanDescription(msg.content, url);
-      const aiTags = await generateRecipeTags({ title, description: scrapeDescription, url, source: scrapeSource });
-      const mergedTags = [...new Set([...forumTags, ...aiTags])].sort();
-      links.push({
-        url,
-        title,
-        description: scrapeDescription,
-        referCode: getPokeCode(url),
-        sharedBy: [{ id: msg.author.id, name: msg.author.username, sharedAt: msg.createdAt.toISOString() }],
-        channelId: forumChannel.id,
-        channelName: forumChannel.name,
-        guildId: thread.guild.id,
-        threadId: thread.id,
-        messageId: msg.id,
-        source: scrapeSource,
-        tags: mergedTags,
-      });
+  return async function importRecipe(url, msg, { channel, thread, forumTags = [], sharedBy }) {
+    const referCode = getPokeCode(url);
+    if (isDuplicateRecipe(url, referCode, urls, codes)) return null;
+
+    const title = thread?.name || extractTitleFromMessage(msg.content, url);
+
+    const description = cleanDescription(msg.content);
+    const source = inferSource(url);
+    const tags = await generateRecipeTags({ title, description, url, source });
+    const recipe = {
+      url, title, description, referCode, source, guildId,
+      sharedBy: [sharedBy || { id: msg.author.id, name: msg.author.username, sharedAt: msg.createdAt.toISOString() }],
+      channelId: thread?.parentId || channel.id,
+      channelName: channel.name,
+      messageId: msg.id,
+      tags: [...new Set([...forumTags, ...tags])].sort(),
+      status: reviewer ? 'approved' : 'pending',
+    };
+    if (thread) recipe.threadId = thread.id;
+    if (reviewer) {
+      recipe.reviewedBy = reviewer.username;
+      recipe.reviewedById = reviewer.id;
     }
-  }
 
-  return { links };
+    const saved = await firestore.saveRecipe(recipe);
+    urls.add(normalizeUrl(url));
+    if (referCode) codes.add(referCode);
+    // A different scrape may have inserted this URL since the initial query.
+    if (saved.updated) return null;
+    if (!reviewer && approvalChannel) await postApprovalEmbed(approvalChannel, recipe, saved.id);
+    return recipe;
+  };
 }
 
 function extractLinks(text) {
   if (!text) return [];
-  // Use a new regex with g flag for matchAll (URL_REGEX is g-free for .test() usage)
   const matches = text.match(/https?:\/\/[^\s<>"')\]]+/gi) || [];
-  return [...new Set(matches.map(u => u.replace(/[.,;:!?)]+$/, '')))];
+  const links = matches.map(u => recipeLink(u.replace(/[.,;:!?)]+$/, ''))?.url.href);
+  return [...new Set(links.filter(Boolean))];
 }
 
 function extractTitleFromMessage(text, url) {
@@ -1141,55 +844,10 @@ function extractTitleFromUrl(url) {
   }
 }
 
-/**
- * Fetch the <title> tag from a URL for better recipe names.
- */
-async function fetchPageTitle(url) {
-  try {
-    const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 5000);
-
-    const res = await fetch(url, {
-      signal: controller.signal,
-      headers: { 'User-Agent': 'Pokedex-Bot/1.0' },
-      redirect: 'follow',
-    });
-    clearTimeout(timeout);
-
-    if (!res.ok) return null;
-
-    const contentType = res.headers.get('content-type') || '';
-    if (!contentType.includes('text/html')) return null;
-
-    const html = await res.text();
-    const match = html.match(/<title[^>]*>([^<]+)<\/title>/i);
-    if (match && match[1]) {
-      const title = match[1].trim()
-        .replace(/\s+/g, ' ')
-        .replace(/\|.*$/, '')  // Remove "| Site Name" suffixes
-        .replace(/-\s*$/, '')
-        .trim();
-      return title.length > 3 ? title.slice(0, 150) : null;
-    }
-    return null;
-  } catch {
-    return null;
-  }
-}
-
-function cleanDescription(text, url) {
+function cleanDescription(text) {
   if (!text) return null;
   const cleaned = text.replace(/https?:\/\/[^\s<>"')\]]+/gi, '').replace(/[<>[\]()]/g, '').trim();
   return cleaned.length > 10 ? cleaned.slice(0, 300) : null;
-}
-
-function isPokeLink(url) {
-  try {
-    const h = new URL(url).hostname.toLowerCase();
-    return h === 'poke.com' || h.endsWith('.poke.com');
-  } catch {
-    return false;
-  }
 }
 
 function getPokeCode(url) {
@@ -1203,25 +861,6 @@ function getPokeCode(url) {
   } catch {
     return null;
   }
-}
-
-// inferSource and extractTags are imported from ../recipes/extractors at the top of this file.
-
-async function fetchChannelMessages(channel, limit) {
-  const allMessages = [];
-  let lastId;
-  let remaining = limit;
-
-  while (remaining > 0) {
-    const batch = await channel.messages.fetch({ limit: Math.min(100, remaining), ...(lastId && { before: lastId }) });
-    if (batch.size === 0) break;
-    allMessages.push(...batch.values());
-    lastId = batch.last().id;
-    remaining -= batch.size;
-    if (batch.size < 100) break;
-  }
-
-  return allMessages.sort((a, b) => a.createdTimestamp - b.createdTimestamp);
 }
 
 function buildProgressBar(pct) {
@@ -1266,8 +905,10 @@ function isDuplicateRecipe(url, referCode, existingUrls, existingCodes) {
 
 module.exports = {
   data: commandData, execute, handleRecipeButton, autocomplete,
+  requiresFirebase: true,
+  requiresOpenRouter: ['retag'],
   // Exported for autoscrape trigger
   extractLinks, normalizeUrl, inferSource, extractTags, extractTitleFromMessage,
-  extractTitleFromUrl, fetchPageTitle, cleanDescription, getPokeCode, isPokeLink,
-  isDuplicateRecipe, findApprovalChannel, postApprovalEmbed,
+  extractTitleFromUrl, cleanDescription, getPokeCode,
+  isDuplicateRecipe, findApprovalChannel, postApprovalEmbed, createRecipeImporter, getForumTags,
 };

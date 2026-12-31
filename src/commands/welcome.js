@@ -191,4 +191,4 @@ async function handleMemberLeave(member) {
   }
 }
 
-module.exports = { data: commandData, execute, handleMemberJoin, handleMemberLeave };
+module.exports = { data: commandData, requiresFirebase: true, execute, handleMemberJoin, handleMemberLeave };
