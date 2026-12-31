@@ -3,15 +3,13 @@ const { version: BOT_VERSION } = require('../../package.json');
 
 const commandData = new SlashCommandBuilder()
   .setName('ping')
-  .setDescription('Check bot latency and uptime');
-
-const startTime = Date.now();
+  .setDescription('Check bot latency, uptime and version');
 
 async function execute(interaction) {
   await interaction.deferReply();
-  const roundtrip = Date.now() - interaction.createdTimestamp;
+  const roundtrip = Math.max(0, Date.now() - interaction.createdTimestamp);
   const ws = interaction.client.ws.ping;
-  const uptime = formatUptime(Date.now() - startTime);
+  const uptime = interaction.client.uptime;
   const guilds = interaction.client.guilds.cache.size;
 
   const embed = new EmbedBuilder()
@@ -19,9 +17,9 @@ async function execute(interaction) {
     .setColor(roundtrip < 200 ? 0x00cc00 : roundtrip < 500 ? 0xffd700 : 0xff0000)
     .addFields(
       { name: '📡 Roundtrip', value: `${roundtrip}ms`, inline: true },
-      { name: '💓 WebSocket', value: `${ws}ms`, inline: true },
-      { name: '⏱️ Uptime', value: uptime, inline: true },
-      { name: '🏠 Servers', value: `${guilds}`, inline: true },
+      { name: '💓 WebSocket', value: Number.isFinite(ws) && ws >= 0 ? `${Math.round(ws)}ms` : 'Unavailable', inline: true },
+      { name: '⏱️ Uptime', value: Number.isFinite(uptime) && uptime >= 0 ? formatUptime(uptime) : 'Unavailable', inline: true },
+      { name: '🏠 Cached Servers', value: `${guilds}`, inline: true },
       { name: '🔖 Version', value: `v${BOT_VERSION}`, inline: true },
     )
     .setTimestamp();
@@ -32,11 +30,6 @@ async function execute(interaction) {
       .setStyle(ButtonStyle.Link)
       .setURL('https://github.com/guirguispierre/pokedex')
       .setEmoji('🐙'),
-    new ButtonBuilder()
-      .setLabel('@guirguispierre')
-      .setStyle(ButtonStyle.Link)
-      .setURL('https://x.com/guirguispierre')
-      .setEmoji('🐦'),
   );
 
   await interaction.editReply({ embeds: [embed], components: [buttons] });

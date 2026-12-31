@@ -26,3 +26,14 @@ export function webUrl(value) {
     return null;
   }
 }
+
+export function selectIssues(issues, { status, priority, category, search } = {}) {
+  const query = search?.trim().toLowerCase();
+  return issues.filter(issue => {
+    if (status && issue.status !== status) return false;
+    if (priority && issue.priority !== priority) return false;
+    if (category && issue.category !== category) return false;
+    return !query || [issue.summary, issue.text, issue.reporterName, issue.id, issue.number]
+      .some(value => String(value ?? '').toLowerCase().includes(query));
+  });
+}

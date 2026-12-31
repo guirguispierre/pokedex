@@ -3,11 +3,11 @@ const assert = require('node:assert/strict');
 const { normalizeEvaluation } = require('../src/services/openrouter');
 
 describe('normalizeEvaluation', () => {
-  test('preserves existing fields and shouldReply alias', () => {
+  test('preserves the response mode and reply', () => {
     const e = normalizeEvaluation({ complete: true, responseMode: 'reply', reply: 'hi?' });
     assert.equal(e.complete, true);
     assert.equal(e.responseMode, 'reply');
-    assert.equal(e.shouldReply, true);
+    assert.equal(e.reply, 'hi?');
   });
 
   test('defaults new fields safely', () => {
@@ -16,7 +16,7 @@ describe('normalizeEvaluation', () => {
     assert.equal(e.shouldFile, false);
     assert.deepEqual(e.contextFields, { expected: null, actual: null, feature: null, frequency: null });
     assert.deepEqual(e.distinctBugs, []);
-    assert.equal(e.receipt, null);
+    assert.equal(Object.hasOwn(e, 'receipt'), false);
   });
 
   test('passes through structured contextFields and distinctBugs', () => {
@@ -29,20 +29,20 @@ describe('normalizeEvaluation', () => {
     });
     assert.equal(e.contextFields.frequency, 'always');
     assert.equal(e.distinctBugs.length, 2);
-    assert.equal(e.receipt.scope, 's');
+    assert.equal(Object.hasOwn(e, 'receipt'), false);
   });
 
   test('coerces invalid types to safe defaults', () => {
     const e = normalizeEvaluation({ contextFields: 'nope', distinctBugs: 'nope', responseMode: 'bogus' });
     assert.deepEqual(e.contextFields, { expected: null, actual: null, feature: null, frequency: null });
     assert.deepEqual(e.distinctBugs, []);
-    assert.equal(e.responseMode, 'react');
+    assert.equal(e.responseMode, 'ignore');
   });
 
   test('rejects array inputs for object fields and tolerates null', () => {
     const e = normalizeEvaluation({ contextFields: [], receipt: [] });
     assert.deepEqual(e.contextFields, { expected: null, actual: null, feature: null, frequency: null });
-    assert.equal(e.receipt, null);
+    assert.equal(Object.hasOwn(e, 'receipt'), false);
     assert.doesNotThrow(() => normalizeEvaluation(null));
   });
 });

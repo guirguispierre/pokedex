@@ -1,28 +1,25 @@
-const { ChannelType, EmbedBuilder } = require('discord.js');
-const { getConfig } = require('../config/config');
+const { EmbedBuilder } = require('discord.js');
 const firestore = require('../services/firestore');
 const { postIssueEmbed } = require('../services/triage');
 const { refreshTriageEmbedForIssue } = require('../services/addContext');
-const { evaluateContext, buildConversationHistory, processConversationResponse } = require('../services/contextEvaluator');
+const context = require('../services/contextEvaluator');
 const {
   collectAttachments, classifyReport, classificationFields, findMatchingIssue, recordCapabilityGap,
 } = require('../services/issueIntake');
-const { canBotReplyInThread } = require('./thread');
+const { applyThreadEvaluation, isFeedbackThread, runForumStarter } = require('./thread');
 const { getStarterMessage } = require('../utils/getStarterMessage');
 
-async function evaluateStarter(starterMessage, issue, report = issue) {
+async function evaluateStarter(starterMessage, issue, mergedReport) {
   try {
-    const history = buildConversationHistory([starterMessage], issue);
-    const evaluation = await evaluateContext(report, history);
-    await processConversationResponse(starterMessage, issue, issue.id, evaluation, {
-      canReply: () => canBotReplyInThread(starterMessage.channel.id),
-    });
+    const history = context.buildConversationHistory([starterMessage], issue);
+    const evaluation = await context.evaluateContext(mergedReport || issue, history);
+    await applyThreadEvaluation(starterMessage, issue, evaluation);
   } catch (err) {
     console.error('Context evaluator failed for issue', issue.id, err);
   }
 }
 
-async function notifyMerge(thread, match, issue) {
+async function notifyMerge(thread, issue) {
   const reporterCount = (issue.reporterIds || []).length;
   await refreshTriageEmbedForIssue(thread.guild, issue, issue.id, {
     field: {
@@ -35,20 +32,17 @@ async function notifyMerge(thread, match, issue) {
   const embed = new EmbedBuilder()
     .setColor(0xffa500)
     .setTitle('Linked to Existing Issue')
-    .setDescription(
-      "This feedback matches an existing issue. I've added your report as additional context.\n\n" +
-      'Future messages here will automatically update the issue.'
-    )
-    .addFields({ name: 'Match', value: `${Math.round(match.score * 100)}%`, inline: true })
+    .setDescription("I've added your feedback to a similar issue.")
     .setTimestamp();
   await thread.send({ embeds: [embed] });
 }
 
 async function handleForumPost(thread) {
-  if (thread.parent?.type !== ChannelType.GuildForum) return;
-  const feedbackForum = getConfig('feedback_forum') || 'feedback';
-  if (thread.parent.name.toLowerCase() !== feedbackForum.toLowerCase() && thread.parent.id !== feedbackForum) return;
+  if (!isFeedbackThread(thread)) return;
+  return runForumStarter(thread.id, () => processForumPost(thread));
+}
 
+async function processForumPost(thread) {
   try {
     await thread.join();
   } catch (err) {
@@ -83,7 +77,7 @@ async function handleForumPost(thread) {
   });
 
   const tags = thread.parent.availableTags || [];
-  const forumTags = (thread.appliedTags || []).map(id => tags.find(t => t.id === id)?.name || 'unknown');
+  const forumTags = (thread.appliedTags || []).map(id => tags.find(t => t.id === id)?.name).filter(Boolean);
   const attachments = collectAttachments(starter.attachments);
   const report = { ...reporter, guild, channel: thread, channelId: thread.id, messageId: starter.id };
   let classification;
@@ -115,7 +109,7 @@ async function handleForumPost(thread) {
 
     // After deleting the placeholder, a Discord error must never resurrect it.
     if (merged) {
-      await notifyMerge(thread, match, merged).catch(err => console.error('Merge notification failed:', err.message));
+      await notifyMerge(thread, merged).catch(err => console.error('Merge notification failed:', err.message));
       await evaluateStarter(starter, merged, { ...classification, text });
       return;
     }

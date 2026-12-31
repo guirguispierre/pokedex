@@ -3,8 +3,8 @@ const admin = require('firebase-admin');
 const firestore = require('../services/firestore');
 const { classifyIssue } = require('../services/openrouter');
 const { mergeIssues } = require('../services/mergeIssues');
-const { findDuplicateClustersAI } = require('../services/duplicates');
-const { postIssueEmbed, priorityColor } = require('../services/triage');
+const { CLUSTER_LIMIT, findDuplicateClustersAI } = require('../services/duplicates');
+const { issueTitle, postIssueEmbed, priorityColor } = require('../services/triage');
 const { refreshTriageEmbedForIssue } = require('../services/addContext');
 const { collectAttachments, findMatchingIssue } = require('../services/issueIntake');
 const { fetchChannelMessages } = require('../utils/channelMessages');
@@ -27,10 +27,10 @@ const commandData = new SlashCommandBuilder()
           .setAutocomplete(true)))
   .addSubcommand(sub =>
     sub.setName('scrape')
-      .setDescription('Bulk-scrape all feedback forum posts — triage, deduplicate, and create issues automatically')
+      .setDescription('Import new forum posts and merge matching reports')
       .addChannelOption(opt =>
         opt.setName('forum')
-          .setDescription('The feedback forum channel (defaults to #feedback)')
+          .setDescription('Forum to import (defaults to a forum with feedback in its name)')
           .addChannelTypes(ChannelType.GuildForum)
           .setRequired(false))
       .addBooleanOption(opt =>
@@ -45,7 +45,7 @@ const commandData = new SlashCommandBuilder()
           .setRequired(false)))
   .addSubcommand(sub =>
     sub.setName('reorganize')
-      .setDescription('AI-scan all open issues for duplicates and merge them automatically'));
+      .setDescription(`Check up to ${CLUSTER_LIMIT} recent open issues for duplicates and merge matching reports`));
 
 async function execute(interaction) {
   if (!canManageMessages(interaction)) return denyStaffAction(interaction);
@@ -126,16 +126,13 @@ async function executeMerge(interaction) {
   const embed = new EmbedBuilder()
     .setColor(0x5865f2)
     .setTitle('🔀 Feedback Merged Into Issue')
-    .setDescription(
-      `This forum post has been merged into issue \`${targetId}\`.\n\n` +
-      `Future messages in this thread will automatically update the target issue.`
-    )
+    .setDescription('Linked this forum post to the target issue.')
     .addFields(
-      { name: 'Target Issue', value: `\`${targetId}\`\n${(targetData.summary || 'No summary').slice(0, 200)}` },
+      { name: 'Target Issue', value: `\`${targetId}\`\n${issueTitle(targetData).slice(0, 200)}` },
       { name: 'This Post', value: threadTitle, inline: true },
       { name: 'Reporters Added', value: `${reporterCount - (targetData.reporterIds?.length || 0)}`, inline: true },
       { name: 'Total Reporters', value: `**${reporterCount}**`, inline: true },
-      { name: 'Attachments Added', value: `${attachments.length}`, inline: true },
+      { name: 'Attachments in post', value: `${attachments.length}`, inline: true },
       { name: 'Merged By', value: interaction.user.username, inline: true },
     );
 
@@ -354,12 +351,11 @@ async function processOneThread(guild, thread, forumChannel, source = 'feedback-
     if (!issue) throw new Error('The linked issue is no longer available.');
     const reporterCount = issue.reporterIds.length;
     await refreshTriageEmbed(guild, issue, existing.id, reporterCount);
-    const similarity = match ? Math.round(match.score * 100) : null;
     return {
       outcome: linked ? 'updated' : 'merged',
       issueId: existing.id,
-      summary: linked ? issue.summary : `${similarity}% match → ${(issue.summary || 'Untitled').slice(0, 60)}`,
-      issue, classification, similarity, reporterCount, contextCount: issue.threadContext?.length || 0,
+      summary: issueTitle(issue),
+      issue, classification, reporterCount, contextCount: issue.threadContext?.length || 0,
     };
   }
 
@@ -375,7 +371,7 @@ async function processOneThread(guild, thread, forumChannel, source = 'feedback-
     reporterName: reporters.find(r => r.id === thread.ownerId)?.name || reporters[0]?.name || 'unknown',
     reporterIds: reporters.map(r => ({ ...r, addedAt: new Date().toISOString() })),
     text: fullText,
-    forumTags: (thread.appliedTags || []).map(id => tags.get(id) || 'unknown'),
+    forumTags: (thread.appliedTags || []).map(id => tags.get(id)).filter(Boolean),
     priority: classification.priority,
     category: classification.category,
     summary: classification.summary,
@@ -399,8 +395,8 @@ async function processOneThread(guild, thread, forumChannel, source = 'feedback-
  * Reorganize — AI-scan all open issues for duplicate clusters and merge them.
  */
 async function executeReorganize(interaction) {
-  // Fetch all open issues
-  const openIssues = await firestore.getOpenIssues(100);
+  const guildId = interaction.guildId || interaction.guild.id;
+  const openIssues = (await firestore.getOpenIssues(CLUSTER_LIMIT)).filter(issue => issue.guildId === guildId);
   if (openIssues.length < 2) {
     return interaction.editReply('Not enough open issues to check for duplicates.');
   }
@@ -416,6 +412,7 @@ async function executeReorganize(interaction) {
   // AI-powered batch duplicate detection
   const clusters = await findDuplicateClustersAI(openIssues);
 
+  if (!clusters) return interaction.editReply('Could not verify the duplicate scan. No issues were merged.');
   if (clusters.length === 0) {
     return interaction.editReply({
       embeds: [new EmbedBuilder()
@@ -446,8 +443,8 @@ async function executeReorganize(interaction) {
 
   // Build summary embed
   const embed = new EmbedBuilder()
-    .setTitle('Reorganization Complete')
-    .setColor(0x2ecc71)
+    .setTitle(mergeResults.length === clusters.length ? 'Duplicate scan complete' : 'Some groups could not be merged')
+    .setColor(mergeResults.length === clusters.length ? 0x2ecc71 : 0xffa500)
     .setDescription(
       `Scanned **${openIssues.length}** open issues.\n` +
       `Found **${clusters.length}** duplicate group${clusters.length !== 1 ? 's' : ''} — merged **${totalMerged}** issue${totalMerged !== 1 ? 's' : ''}.`
@@ -470,7 +467,7 @@ async function executeReorganize(interaction) {
   }
 
   if (mergeResults.length > shown) {
-    embed.addFields({ name: '...', value: `_and ${mergeResults.length - shown} more groups_` });
+    embed.addFields({ name: 'Additional merged groups', value: String(mergeResults.length - shown) });
   }
 
   embed.setFooter({ text: `Reorganized by ${interaction.user.username}` });
@@ -493,7 +490,7 @@ function replyUpdated(interaction, { issue, reporterCount, contextCount }) {
       `I've refreshed the context and reporter list.`
     )
     .addFields(
-      { name: 'Summary', value: issue.summary || 'N/A' },
+      { name: 'Summary', value: issueTitle(issue).slice(0, 1024) },
       { name: 'Priority', value: issue.priority || 'unclassified', inline: true },
       { name: 'Status', value: (issue.status || 'open').toUpperCase(), inline: true },
       { name: 'Reporters', value: `**${reporterCount}** unique user${reporterCount !== 1 ? 's' : ''}`, inline: true },
@@ -505,18 +502,14 @@ function replyUpdated(interaction, { issue, reporterCount, contextCount }) {
   return interaction.editReply({ embeds: [embed] });
 }
 
-function replyMerged(interaction, { issue: existing, classification, similarity, reporterCount, contextCount }) {
+function replyMerged(interaction, { issue: existing, classification, reporterCount, contextCount }) {
   const embed = new EmbedBuilder()
     .setColor(0xffa500)
     .setTitle('Duplicate Found — Merged')
-    .setDescription(
-      `This feedback matches an existing issue. I've merged the context and linked this thread.\n\n` +
-      `Future messages here will automatically update the issue.`
-    )
+    .setDescription('Added this post to the matching issue and linked the thread.')
     .addFields(
       { name: 'This Post', value: classification.summary, inline: false },
-      { name: 'Existing Issue', value: existing.summary || 'No summary', inline: false },
-      { name: 'Match', value: `${similarity}%`, inline: true },
+      { name: 'Existing Issue', value: issueTitle(existing).slice(0, 1024), inline: false },
       { name: 'Priority', value: existing.priority || 'unclassified', inline: true },
       { name: 'Reporters', value: `**${reporterCount}** unique user${reporterCount !== 1 ? 's' : ''}`, inline: true },
       { name: 'Context Entries', value: `${contextCount}`, inline: true },
@@ -531,10 +524,7 @@ async function replyCreated(interaction, { issueId, classification, reporterCoun
   const embed = new EmbedBuilder()
     .setColor(priorityColor(classification.priority))
     .setTitle('Issue Created from Feedback')
-    .setDescription(
-      `I've triaged this forum post into a new issue.\n\n` +
-      `Future messages in this thread will automatically update the issue.`
-    )
+    .setDescription('Saved the report and linked this thread.')
     .addFields(
       { name: 'Summary', value: classification.summary },
       { name: 'Priority', value: classification.priority, inline: true },
@@ -636,7 +626,7 @@ async function autocomplete(interaction) {
         const d = doc.data();
         const reporters = (d.reporterIds || []).length;
         return {
-          name: `${doc.id.slice(0, 8)}… | ${d.priority || '?'} | ${reporters} reporter${reporters !== 1 ? 's' : ''} | ${(d.summary || 'Untitled').slice(0, 50)}`,
+          name: `${doc.id.slice(0, 8)}… | ${d.priority || '?'} | ${reporters} reporter${reporters !== 1 ? 's' : ''} | ${issueTitle(d).slice(0, 50)}`,
           value: doc.id,
         };
       });

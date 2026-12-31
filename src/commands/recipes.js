@@ -8,14 +8,18 @@ const { generateRecipeTags } = require('../services/recipeTagger');
 const { canManageMessages } = require('../utils/permissions');
 const { isPublicChannel } = require('../utils/publicChannel');
 const { findStaffChannel } = require('../services/triage');
-const { recipeLink, serializeRecipe } = require('../recipes/public');
+const { recipeLink, recipeTitle, serializeRecipe } = require('../recipes/public');
+
+const APPROVAL_BATCH_SIZE = 200;
+const GRAB_LIMIT = 50;
+const MISSING_APPROVAL_CHANNEL = 'Ask an administrator to set `recipe_approval_channel` to a private staff channel using `/config set`.';
 
 const commandData = new SlashCommandBuilder()
   .setName('recipes')
-  .setDescription('Community recipe collection from #show-and-tell')
+  .setDescription('Browse and manage community recipes')
   .addSubcommand(sub =>
     sub.setName('scrape')
-      .setDescription('Scrape #show-and-tell for recipe links — sends each for approval before publishing')
+      .setDescription('Import recipe links from a public forum or text channel')
       .addChannelOption(opt =>
         opt.setName('channel')
           .setDescription('Channel to scrape (defaults to #show-and-tell)')
@@ -29,7 +33,7 @@ const commandData = new SlashCommandBuilder()
           .setRequired(false))
       .addBooleanOption(opt =>
         opt.setName('auto-approve')
-          .setDescription('Skip approval — publish all scraped recipes directly to the website')
+          .setDescription('Automatically approve new recipes (default: false)')
           .setRequired(false)))
   .addSubcommand(sub =>
     sub.setName('list')
@@ -47,24 +51,24 @@ const commandData = new SlashCommandBuilder()
           .setRequired(false))
       .addStringOption(opt =>
         opt.setName('tags')
-          .setDescription('Comma-separated tags (e.g. "competitive, rain team, ou")')
+          .setDescription('Comma-separated tags such as travel, google-calendar, automation')
           .setRequired(false)))
   .addSubcommand(sub =>
     sub.setName('pending')
       .setDescription('Show recipes waiting for approval'))
   .addSubcommand(sub =>
     sub.setName('approve-all')
-      .setDescription('Bulk-approve all pending recipes'))
+      .setDescription(`Approve up to ${APPROVAL_BATCH_SIZE} pending recipes, newest first`))
   .addSubcommand(sub =>
     sub.setName('grab')
-      .setDescription('Scrape this thread for recipe links and send to the website')
+      .setDescription('Import recipe links from this public thread or forum post')
       .addBooleanOption(opt =>
         opt.setName('auto-approve')
-          .setDescription('Publish directly without approval (default: false)')
+          .setDescription('Automatically approve new recipes (default: false)')
           .setRequired(false)))
   .addSubcommand(sub =>
     sub.setName('approve')
-      .setDescription('Approve a specific pending recipe by ID')
+      .setDescription('Approve a recipe by ID')
       .addStringOption(opt =>
         opt.setName('id')
           .setDescription('Recipe ID to approve')
@@ -135,16 +139,9 @@ async function executeScrape(interaction) {
   }
   const autoApprove = interaction.options.getBoolean('auto-approve') ?? false;
 
-  // Find the approval channel (only needed if not auto-approving)
-  let approvalChannel = null;
-  if (!autoApprove) {
-    approvalChannel = findApprovalChannel(interaction.guild);
-    if (!approvalChannel) {
-      return interaction.reply({
-        content: 'Create a private #recipe-approval channel for staff. Set one with `/config set recipe_approval_channel <channel-name>`.',
-        ephemeral: true,
-      });
-    }
+  const approvalChannel = autoApprove ? null : findApprovalChannel(interaction.guild);
+  if (!autoApprove && !approvalChannel) {
+    return interaction.reply({ content: MISSING_APPROVAL_CHANNEL, ephemeral: true });
   }
 
   await interaction.deferReply({ ephemeral: true });
@@ -152,24 +149,27 @@ async function executeScrape(interaction) {
   const maxMessages = interaction.options.getInteger('limit') || 100;
   const isForum = channel.type === ChannelType.GuildForum;
   const existing = await firestore.getAllRecipes(500);
-  const importRecipe = createRecipeImporter(existing, {
+  const { importLinks, stats } = createRecipeImporter(existing, {
     guildId: interaction.guild.id,
     reviewer: autoApprove ? interaction.user : null,
     approvalChannel,
   });
   const scraped = new Set(existing.map(r => isForum ? r.threadId : r.messageId).filter(Boolean));
-  const posts = isForum ? await fetchForumThreads(channel) : await fetchChannelMessages(channel, maxMessages);
+  const { posts, fetchErrors } = isForum
+    ? await fetchForumThreads(channel)
+    : { posts: await fetchChannelMessages(channel, maxMessages), fetchErrors: 0 };
   const pending = posts.filter(post => !scraped.has(post.id));
   const toScan = pending.slice(0, maxMessages);
   const skipped = posts.length - pending.length;
-  const stats = { found: 0, new: 0, duplicate: 0, skipped, noLinks: 0, errored: 0 };
+  let readErrors = 0;
+  let noLinks = 0;
 
   const unit = isForum ? 'post' : 'message';
   const progressEmbed = processed => new EmbedBuilder()
     .setTitle('Scraping Recipes...')
     .setColor(0xf0c840)
     .setDescription(
-      `Processing **${isForum ? '' : '#'}${channel.name}** — ${processed}/${toScan.length} new ${unit}s\n` +
+      `Processing **${isForum ? '' : '#'}${channel.name}** — ${processed}/${toScan.length} new ${unit}${toScan.length === 1 ? '' : 's'}\n` +
       buildProgressBar(Math.round(processed / Math.max(toScan.length, 1) * 100)) +
       (skipped ? `\n_${skipped} already-scraped ${unit}${skipped !== 1 ? 's' : ''} skipped_` : '')
     )
@@ -184,18 +184,11 @@ async function executeScrape(interaction) {
         ? { channel, thread: post, forumTags: getForumTags(post, channel) }
         : { channel };
       const before = stats.found;
-      for (const msg of messages) {
-        for (const url of extractLinks(msg.content)) {
-          stats.found++;
-          const recipe = await importRecipe(url, msg, context);
-          if (recipe) stats.new++;
-          else stats.duplicate++;
-        }
-      }
-      if (stats.found === before) stats.noLinks++;
+      for (const msg of messages) await importLinks(msg, context);
+      if (stats.found === before) noLinks++;
     } catch (err) {
       console.error(`Recipe scrape error (${post.id}):`, err.message);
-      stats.errored++;
+      readErrors++;
     }
 
     if ((i + 1) % progressInterval === 0 || i === toScan.length - 1) {
@@ -203,23 +196,17 @@ async function executeScrape(interaction) {
     }
   }
 
-  // Final summary
-  const statusLabel = autoApprove ? 'Auto-Approved' : 'Sent for Approval';
-  const statusDesc = autoApprove
-    ? `All new recipes are **live on the website** now.`
-    : `All new recipes have been sent to ${approvalChannel} for review.`;
-
+  const checked = toScan.length - readErrors;
   const embed = new EmbedBuilder()
-    .setTitle('Recipe Scrape Complete')
-    .setColor(stats.errored > 0 ? 0xffa500 : 0x2ecc71)
-    .setDescription(`Scraped **#${channel.name}** for recipe links.\n\n${statusDesc}`)
+    .setTitle('Recipe import results')
+    .setColor(fetchErrors || readErrors || stats.failed || stats.missedAlerts ? 0xffa500 : 0x2ecc71)
+    .setDescription(`Checked ${checked} ${unit}${checked === 1 ? '' : 's'} in **#${channel.name}**.`)
     .addFields(
-      { name: 'Links Found', value: `${stats.found}`, inline: true },
-      { name: statusLabel, value: `${stats.new}`, inline: true },
-      { name: 'Duplicates', value: `${stats.duplicate}`, inline: true },
-      { name: 'Already Scraped', value: `${stats.skipped}`, inline: true },
-      { name: 'No Links', value: `${stats.noLinks}`, inline: true },
-      { name: 'Errors', value: `${stats.errored}`, inline: true },
+      { name: 'Links Found', value: String(stats.found), inline: true },
+      ...importFields(stats, autoApprove),
+      { name: 'Already Scraped', value: String(skipped), inline: true },
+      { name: 'Without Links', value: String(noLinks), inline: true },
+      { name: 'Read Errors', value: String(readErrors + fetchErrors), inline: true },
     )
     .setTimestamp();
 
@@ -242,23 +229,23 @@ async function executeList(interaction) {
 
   const recipes = (await firestore.getApprovedRecipes(25)).map(serializeRecipe).filter(Boolean);
   if (recipes.length === 0) {
-    return interaction.editReply('No approved recipes yet! Use `/recipes scrape` to import from #show-and-tell, then approve them.');
+    return interaction.editReply('No approved recipes to display. Submit one with `/recipes add`.');
   }
 
   const pageUrl = recipePageUrl();
   const lines = recipes.slice(0, 20).map((r, i) => {
     const shares = r.shareCount > 1 ? ` (${r.shareCount} shares)` : '';
     const src = r.source ? ` \`${r.source}\`` : '';
-    return `**${i + 1}.** [${(r.title || 'Untitled').slice(0, 50)}](${r.url})${src}${shares}`;
+    return `**${i + 1}.** [${recipeTitle(r).slice(0, 50)}](${r.url})${src}${shares}`;
   });
 
   const embed = new EmbedBuilder()
     .setTitle('Community Recipes')
     .setColor(0xf0c840)
     .setDescription(lines.join('\n'))
-    .setFooter({ text: `${recipes.length} approved recipes` })
+    .setFooter({ text: `Showing ${lines.length} approved recipe${lines.length === 1 ? '' : 's'}` })
     .setTimestamp();
-  if (pageUrl) embed.addFields({ name: 'Full Collection', value: `[View all recipes on the web](${pageUrl})` });
+  if (pageUrl) embed.addFields({ name: 'Recipe Page', value: `[Browse recipes](${pageUrl})` });
 
   return interaction.editReply({ embeds: [embed] });
 }
@@ -277,19 +264,16 @@ async function executeAdd(interaction) {
   // Check if already exists
   const existing = await firestore.getRecipeByUrl(url);
   if (existing) {
-    const status = existing.status || 'approved';
+    const status = existing.status ? ` (status: **${existing.status}**)` : '';
     return interaction.reply({
-      content: `This recipe already exists (status: **${status}**).`,
+      content: `This recipe already exists${status}.`,
       ephemeral: true,
     });
   }
 
   const approvalChannel = findApprovalChannel(interaction.guild);
   if (!approvalChannel) {
-    return interaction.reply({
-      content: 'Create a private #recipe-approval channel for staff. Set one with `/config set recipe_approval_channel <channel-name>`.',
-      ephemeral: true,
-    });
+    return interaction.reply({ content: MISSING_APPROVAL_CHANNEL, ephemeral: true });
   }
 
   await interaction.deferReply({ ephemeral: true });
@@ -309,16 +293,17 @@ async function executeAdd(interaction) {
     status: 'pending',
   };
 
-  const saved = await firestore.saveRecipe(recipe);
-  if (saved.updated) return interaction.editReply('This recipe already exists.');
-  await postApprovalEmbed(approvalChannel, recipe, saved.id);
+  const saved = await saveNewRecipe(recipe, approvalChannel);
+  if (!saved) return interaction.editReply('This recipe already exists.');
 
   const embed = new EmbedBuilder()
-    .setTitle('Recipe Submitted for Approval')
+    .setTitle('Recipe pending review')
     .setColor(0xf0c840)
     .setDescription(
       `[${recipe.title || url}](${url})\n\n` +
-      `Your recipe is awaiting staff review. It will appear on the recipe page once approved.`
+      (saved.missedAlert
+        ? 'Saved for review, but I couldn’t notify staff. A moderator can find it with `/recipes pending`.'
+        : 'I posted your recipe for staff review.')
     )
     .addFields(
       { name: 'Source', value: recipe.source || 'Unknown', inline: true },
@@ -345,15 +330,15 @@ async function executePending(interaction) {
 
   const lines = recipes.map((r, i) => {
     const src = r.source ? ` \`${r.source}\`` : '';
-    const by = r.sharedBy?.[0]?.name || 'unknown';
-    return `**${i + 1}.** [${(r.title || 'Untitled').slice(0, 50)}](${r.url})${src} — by ${by}`;
+    const by = r.sharedBy?.[0]?.name;
+    return `**${i + 1}.** [${recipeTitle(r).slice(0, 50)}](${r.url})${src}${by ? ` — by ${by}` : ''}`;
   });
 
   const embed = new EmbedBuilder()
     .setTitle('Pending Recipe Approvals')
     .setColor(0xffa500)
     .setDescription(lines.join('\n'))
-    .setFooter({ text: `${recipes.length} pending` })
+    .setFooter({ text: `Showing ${lines.length} pending recipe${lines.length === 1 ? '' : 's'}` })
     .setTimestamp();
 
   return interaction.editReply({ embeds: [embed] });
@@ -364,7 +349,7 @@ async function executePending(interaction) {
 async function executeApproveAll(interaction) {
   await interaction.deferReply({ ephemeral: true });
 
-  const pending = await firestore.getPendingRecipes(500);
+  const pending = await firestore.getPendingRecipes(APPROVAL_BATCH_SIZE);
   if (pending.length === 0) {
     return interaction.editReply('No pending recipes to approve.');
   }
@@ -379,13 +364,15 @@ async function executeApproveAll(interaction) {
     }
   }
 
+  const failed = pending.length - approved;
   const embed = new EmbedBuilder()
-    .setTitle('All Recipes Approved')
-    .setColor(0x2ecc71)
-    .setDescription(`**${approved}** recipe${approved !== 1 ? 's' : ''} approved and now live on the website.`)
+    .setTitle('Recipe approval results')
+    .setColor(failed ? 0xffa500 : 0x2ecc71)
+    .setDescription(`Approved **${approved} of ${pending.length}** pending recipes.` +
+      (pending.length === APPROVAL_BATCH_SIZE ? '\nMore recipes may be waiting. Check `/recipes pending`.' : ''))
     .addFields(
-      { name: 'Approved By', value: interaction.user.username, inline: true },
-      { name: 'Total Approved', value: `${approved}`, inline: true },
+      { name: 'Approved', value: String(approved), inline: true },
+      { name: 'Failed', value: String(failed), inline: true },
     )
     .setTimestamp();
 
@@ -412,61 +399,40 @@ async function executeGrab(interaction) {
 
   await interaction.deferReply({ ephemeral: true });
 
-  const importRecipe = createRecipeImporter(await firestore.getAllRecipes(500), {
+  const { importLinks, stats } = createRecipeImporter(await firestore.getAllRecipes(500), {
     guildId: interaction.guild.id,
     reviewer: autoApprove ? interaction.user : null,
     approvalChannel: autoApprove ? null : findApprovalChannel(interaction.guild),
+    limit: GRAB_LIMIT,
   });
-
-  const MAX_URLS_PER_GRAB = 50;
-  const recipes = [];
-  const stats = { found: 0, duplicate: 0 };
-  let truncated = false;
   for (const msg of await fetchRecipeMessages(channel)) {
-    for (const url of extractLinks(msg.content)) {
-      stats.found++;
-      // Count only new links against the limit so a second grab can make progress.
-      if (recipes.length >= MAX_URLS_PER_GRAB) {
-        truncated = true;
-        continue;
-      }
-      const recipe = await importRecipe(url, msg, { channel: channel.parent || channel, thread: channel });
-      if (recipe) recipes.push(recipe);
-      else stats.duplicate++;
-    }
+    await importLinks(msg, { channel: channel.parent || channel, thread: channel });
   }
+  if (stats.found === 0) return interaction.editReply('No supported recipe links found in this thread.');
 
-  if (stats.found === 0) {
-    return interaction.editReply('No links found in this thread.');
-  }
-
+  const recipes = stats.saved;
   const statusText = autoApprove ? 'approved' : 'pending review';
   const pageUrl = recipePageUrl();
-  const truncationNote = truncated
-    ? `\n_(limited to ${MAX_URLS_PER_GRAB} new recipes — run again to process the rest)_`
+  const truncationNote = stats.deferred
+    ? `\nSkipped ${stats.deferred} after reaching the ${GRAB_LIMIT}-recipe limit. Run again to continue.`
     : '';
-
   const embed = new EmbedBuilder()
-    .setTitle(autoApprove ? 'Recipes Published' : 'Recipes Submitted')
-    .setColor(autoApprove ? 0x2ecc71 : 0xf0c840)
+    .setTitle('Thread import results')
+    .setColor(stats.failed || stats.missedAlerts ? 0xffa500 : 0x2ecc71)
     .setDescription(`Found **${stats.found}** link${stats.found !== 1 ? 's' : ''} in this thread.${truncationNote}`)
-    .addFields(
-      { name: autoApprove ? 'Published' : 'Pending Approval', value: `${recipes.length}`, inline: true },
-      { name: 'Duplicates', value: `${stats.duplicate}`, inline: true },
-    )
+    .addFields(...importFields(stats, autoApprove))
     .setTimestamp();
 
-  // Show what was found
   if (recipes.length > 0) {
     const lines = recipes.slice(0, 8).map(r => {
       const src = r.source ? ` \`${r.source}\`` : '';
-      return `• [${(r.title || 'Untitled').slice(0, 50)}](${r.url})${src}`;
+      return `• [${recipeTitle(r).slice(0, 50)}](${r.url})${src}`;
     });
     if (recipes.length > 8) lines.push(`_...and ${recipes.length - 8} more_`);
     embed.addFields({ name: `Recipes (${statusText})`, value: lines.join('\n').slice(0, 1024) });
   }
 
-  if (autoApprove && pageUrl) {
+  if (autoApprove && recipes.length && pageUrl) {
     embed.addFields({ name: 'Recipe Page', value: `[View on website](${pageUrl})` });
   }
 
@@ -494,7 +460,7 @@ async function executeApprove(interaction) {
   const embed = new EmbedBuilder()
     .setTitle('Recipe Approved')
     .setColor(0x2ecc71)
-    .setDescription(`[${(recipe.title || 'Untitled').slice(0, 80)}](${recipe.url})`)
+    .setDescription(`[${recipeTitle(recipe).slice(0, 80)}](${recipe.url})`)
     .addFields(
       { name: 'Source', value: recipe.source || 'Unknown', inline: true },
       { name: 'Approved By', value: interaction.user.username, inline: true },
@@ -529,7 +495,7 @@ async function executeDelete(interaction) {
   const embed = new EmbedBuilder()
     .setTitle('Recipe Deleted')
     .setColor(0xf43f5e)
-    .setDescription(`**${(recipe.title || 'Untitled').slice(0, 80)}** has been deleted.`)
+    .setDescription(`**${recipeTitle(recipe).slice(0, 80)}** has been deleted.`)
     .addFields(
       { name: 'URL', value: (recipe.url || 'Unknown').slice(0, 200) },
       { name: 'Deleted By', value: interaction.user.username, inline: true },
@@ -547,6 +513,7 @@ async function executeRetag(interaction) {
 
   const recipes = await firestore.getAllRecipesUncapped();
   const total = recipes.length;
+  if (!total) return interaction.editReply({ content: 'There are no recipes to retag.' });
   await interaction.editReply({ content: `⏳ ${preview ? 'Previewing' : 'Retagging'} ${total} recipes via OpenRouter...` });
 
   const changes = [];
@@ -565,23 +532,26 @@ async function executeRetag(interaction) {
     }
   }
 
+  if (!changes.length) {
+    return interaction.editReply({ content: `Checked ${total} recipe${total === 1 ? '' : 's'}. No tag or source changes found.` });
+  }
+
   if (preview) {
-    // Just report what would change — no writes
     const sample = changes.slice(0, 5).map(c => {
       const fields = [];
-      if (c.oldSource !== c.newSource) fields.push(`${c.oldSource || '?'} → ${c.newSource || '?'}`);
+      if (c.oldSource !== c.newSource) fields.push(`${c.oldSource || 'No source'} → ${c.newSource || 'No source'}`);
       if (c.tagsChanged) fields.push(`${JSON.stringify(c.oldTags)} → ${JSON.stringify(c.newTags)}`);
       return `• \`${c.id.slice(0, 8)}\`: ${fields.join(', ')}`;
     }).join('\n').slice(0, 1750);
     return interaction.editReply({
-      content: `🔍 **Preview**: ${changes.length} of ${total} recipes would change.\n${sample}\n\nRun \`/recipes retag preview:false\` to apply.`,
+      content: `🔍 **Preview**: ${changes.length} of ${total} recipe${total === 1 ? '' : 's'} would change.\n${sample}\n\nRun \`/recipes retag preview:false\` to apply.`,
     });
   }
 
   const { succeeded, failed } = await writeRetags(changes);
   const summary = failed > 0
     ? `⚠️ Retagged ${succeeded} of ${changes.length} changed recipes (${failed} failed — see logs). Scanned ${total} total.`
-    : `✅ Retagged ${succeeded} of ${total} recipes (${total - changes.length} already correct).`;
+    : `✅ Retagged ${succeeded} of ${total} recipes (${total - changes.length} unchanged).`;
 
   return interaction.editReply({ content: summary });
 }
@@ -605,7 +575,7 @@ async function autocomplete(interaction) {
         )
         .slice(0, 25)
         .map(r => ({
-          name: `${(r.title || 'Untitled').slice(0, 60)} | ${r.source || '?'} | ${r.id.slice(0, 8)}…`,
+          name: [recipeTitle(r).slice(0, 60), r.source, r.id.slice(0, 8)].filter(Boolean).join(' | ').slice(0, 100),
           value: r.id,
         }));
       await interaction.respond(filtered);
@@ -620,7 +590,7 @@ async function autocomplete(interaction) {
         )
         .slice(0, 25)
         .map(r => ({
-          name: `${(r.title || 'Untitled').slice(0, 60)} | ${r.source || '?'} | ${r.status}`,
+          name: [recipeTitle(r).slice(0, 60), r.source, r.status].filter(Boolean).join(' | ').slice(0, 100),
           value: r.id,
         }));
       await interaction.respond(filtered);
@@ -639,19 +609,17 @@ async function postApprovalEmbed(channel, recipe, recipeId) {
   const tags = (recipe.tags || []).length > 0
     ? `\nTags: ${recipe.tags.map(t => `\`${t}\``).join(' ')}`
     : '';
-  const sharer = recipe.sharedBy?.[0]?.name || 'unknown';
+  const sharer = recipe.sharedBy?.[0]?.name;
 
   const embed = new EmbedBuilder()
     .setTitle('New Recipe — Awaiting Approval')
     .setColor(0xf0c840)
     .setDescription(
-      `**[${(recipe.title || 'Untitled Recipe').slice(0, 100)}](${recipe.url})**\n` +
-      `Source: **${recipe.source || 'Unknown'}**${code}${tags}\n` +
-      `Shared by: **${sharer}**`
+      `**[${recipeTitle(recipe).slice(0, 100)}](${recipe.url})**\n` +
+      `Source: **${recipe.source}**${code}${tags}` +
+      (sharer ? `\\nShared by: **${sharer}**` : '')
     )
-    .addFields(
-      { name: 'URL', value: (recipe.url || 'Unknown').slice(0, 200) },
-    )
+    .addFields({ name: 'URL', value: recipe.url.slice(0, 200) })
     .setFooter({ text: `Recipe ID: ${recipeId}` })
     .setTimestamp();
 
@@ -659,11 +627,24 @@ async function postApprovalEmbed(channel, recipe, recipeId) {
     embed.addFields({ name: 'Description', value: recipe.description.slice(0, 200) });
   }
 
-  try {
-    await channel.send({ embeds: [embed], components: [approvalButtons(recipeId)] });
-  } catch (err) {
-    console.error('Failed to post recipe approval embed:', err.message);
+  await channel.send({ embeds: [embed], components: [approvalButtons(recipeId)] });
+}
+
+// The pending record remains reviewable even when Discord cannot deliver the alert.
+async function saveNewRecipe(recipe, approvalChannel) {
+  const saved = await firestore.saveRecipe(recipe);
+  if (saved.disabled) throw new Error('Recipe storage is unavailable.');
+  if (saved.updated) return null;
+  if (recipe.status === 'pending') {
+    if (!approvalChannel) return { missedAlert: true };
+    try {
+      await postApprovalEmbed(approvalChannel, recipe, saved.id);
+    } catch (err) {
+      console.error('Failed to send recipe review alert:', err.message);
+      return { missedAlert: true };
+    }
   }
+  return { missedAlert: false };
 }
 
 const DECISIONS = {
@@ -704,7 +685,7 @@ async function handleRecipeButton(interaction) {
     await firestore.deleteRecipe(recipeId);
   } else {
     if (recipe.status !== 'pending') {
-      return interaction.reply({ content: `This recipe has already been **${recipe.status}**.`, ephemeral: true });
+      return interaction.reply({ content: recipe.status ? `This recipe has already been **${recipe.status}**.` : 'This recipe has no review status.', ephemeral: true });
     }
     await firestore.updateRecipeStatus(recipeId, result.toLowerCase(), interaction.user.id, interaction.user.username);
   }
@@ -728,19 +709,22 @@ function findApprovalChannel(guild) {
 
 async function fetchForumThreads(channel) {
   const threads = [];
+  let fetchErrors = 0;
   try {
     const active = await channel.threads.fetchActive();
     threads.push(...active.threads.values());
   } catch (err) {
+    fetchErrors++;
     console.error('Failed to fetch active threads:', err.message);
   }
   try {
     const archived = await channel.threads.fetchArchived({ limit: 100 });
     threads.push(...archived.threads.values());
   } catch (err) {
+    fetchErrors++;
     console.error('Failed to fetch archived threads:', err.message);
   }
-  return threads.sort((a, b) => b.createdTimestamp - a.createdTimestamp);
+  return { posts: threads.sort((a, b) => b.createdTimestamp - a.createdTimestamp), fetchErrors };
 }
 
 async function fetchRecipeMessages(thread) {
@@ -762,15 +746,54 @@ function getForumTags(thread, forumChannel) {
     .filter(Boolean);
 }
 
-// One duplicate index per scrape. Avoid AI calls for links we've already seen.
-function createRecipeImporter(existing, { guildId, reviewer, approvalChannel }) {
+function importFields(stats, autoApprove) {
+  const fields = [
+    { name: autoApprove ? 'Auto-Approved' : 'Pending Review', value: String(stats.saved.length), inline: true },
+    { name: 'Duplicates', value: String(stats.duplicates), inline: true },
+    { name: 'Failed Imports', value: String(stats.failed), inline: true },
+  ];
+  if (stats.missedAlerts) {
+    fields.push({ name: 'Missed review alerts', value: `${stats.missedAlerts} saved without a staff notification. Check \`/recipes pending\`.` });
+  }
+  return fields;
+}
+
+function createRecipeImporter(existing, { guildId, reviewer, approvalChannel, limit = Infinity }) {
   const urls = new Set(existing.filter(r => r.url).map(r => normalizeUrl(r.url)));
   const codes = new Set(existing.map(r => r.referCode).filter(Boolean));
+  const stats = { found: 0, saved: [], duplicates: 0, failed: 0, missedAlerts: 0, deferred: 0 };
 
-  return async function importRecipe(url, msg, { channel, thread, forumTags = [], sharedBy }) {
-    const referCode = getPokeCode(url);
-    if (isDuplicateRecipe(url, referCode, urls, codes)) return null;
+  async function importLinks(msg, context, urlsInMessage = extractLinks(msg.content)) {
+    for (const url of urlsInMessage) {
+      stats.found++;
+      const referCode = getPokeCode(url);
+      if (isDuplicateRecipe(url, referCode, urls, codes)) {
+        stats.duplicates++;
+        continue;
+      }
+      if (stats.saved.length >= limit) {
+        stats.deferred++;
+        continue;
+      }
+      try {
+        const recipe = await buildRecipe(url, referCode, msg, context);
+        const result = await saveNewRecipe(recipe, approvalChannel);
+        urls.add(normalizeUrl(url));
+        if (referCode) codes.add(referCode);
+        if (result) {
+          stats.saved.push(recipe);
+          if (result.missedAlert) stats.missedAlerts++;
+        } else {
+          stats.duplicates++;
+        }
+      } catch (err) {
+        stats.failed++;
+        console.error('Recipe import failed:', err.message);
+      }
+    }
+  }
 
+  async function buildRecipe(url, referCode, msg, { channel, thread, forumTags = [], sharedBy }) {
     const title = thread?.name || extractTitleFromMessage(msg.content, url);
 
     const description = cleanDescription(msg.content);
@@ -791,14 +814,10 @@ function createRecipeImporter(existing, { guildId, reviewer, approvalChannel }) 
       recipe.reviewedById = reviewer.id;
     }
 
-    const saved = await firestore.saveRecipe(recipe);
-    urls.add(normalizeUrl(url));
-    if (referCode) codes.add(referCode);
-    // A different scrape may have inserted this URL since the initial query.
-    if (saved.updated) return null;
-    if (!reviewer && approvalChannel) await postApprovalEmbed(approvalChannel, recipe, saved.id);
     return recipe;
-  };
+  }
+
+  return { importLinks, stats };
 }
 
 function extractLinks(text) {
@@ -840,7 +859,7 @@ function extractTitleFromUrl(url) {
     }
     return u.hostname;
   } catch {
-    return 'Untitled Recipe';
+    return null;
   }
 }
 
@@ -910,5 +929,5 @@ module.exports = {
   // Exported for autoscrape trigger
   extractLinks, normalizeUrl, inferSource, extractTags, extractTitleFromMessage,
   extractTitleFromUrl, cleanDescription, getPokeCode,
-  isDuplicateRecipe, findApprovalChannel, postApprovalEmbed, createRecipeImporter, getForumTags,
+  isDuplicateRecipe, findApprovalChannel, createRecipeImporter, getForumTags,
 };

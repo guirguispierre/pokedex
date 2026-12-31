@@ -41,7 +41,7 @@ const moduleExports = {
     .addSubcommand((subcommand) =>
       subcommand
         .setName('status')
-        .setDescription('Update a suggestion status (Moderator only)')
+        .setDescription('Update a suggestion status (requires Manage Messages)')
         .addStringOption((option) =>
           option
             .setName('id')
@@ -65,7 +65,7 @@ const moduleExports = {
     .addSubcommand((subcommand) =>
       subcommand
         .setName('channel')
-        .setDescription('Set the suggestions channel (Admin only)')
+        .setDescription('Set the suggestions channel (requires Manage Server)')
         .addChannelOption((option) =>
           option
             .setName('channel')
@@ -103,7 +103,7 @@ async function handleIdea(interaction) {
     if (!configDoc.exists) {
       return interaction.editReply({
         content:
-          '❌ Suggestions channel not configured. An admin must run `/suggest channel` first.',
+          'Ask someone with **Manage Server** to set up a suggestions channel using `/suggest channel`.',
       });
     }
 
@@ -113,7 +113,7 @@ async function handleIdea(interaction) {
     if (!channel) {
       return interaction.editReply({
         content:
-          '❌ Suggestions channel not found. An admin may need to reconfigure it with `/suggest channel`.',
+          'I couldn’t find the suggestions channel. Ask someone with **Manage Server** to run `/suggest channel`.',
       });
     }
 
@@ -160,7 +160,7 @@ async function handleStatus(interaction) {
   try {
     if (!interaction.member.permissions.has('ManageMessages')) {
       return interaction.reply({
-        content: '❌ You do not have permission to manage suggestions.',
+        content: 'You need **Manage Messages** to update suggestions.',
         ephemeral: true,
       });
     }
@@ -239,7 +239,7 @@ async function handleChannel(interaction) {
   try {
     if (!interaction.member.permissions.has('ManageGuild')) {
       return interaction.reply({
-        content: '❌ You do not have permission to configure suggestions.',
+        content: 'You need **Manage Server** to set the suggestions channel.',
         ephemeral: true,
       });
     }

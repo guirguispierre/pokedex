@@ -130,7 +130,8 @@ test('numbered fallback ticket keeps its prefix, fits Discord and stores both ID
   };
   await triage.postIssueEmbed(fakeStaffGuild({ channels: [channel] }), issue, 'ticket');
   const embed = send.mock.calls[0].arguments[0].embeds[0].toJSON();
-  assert.match(embed.title, /^#42 — \[Pokedex self → fallback\]/);
+  assert.match(embed.title, /^#42 — \[Pokedex bot\]/);
+  assert.ok(embed.fields.some(field => field.name === 'Routing' && field.value.includes('unavailable')));
   assert.ok(embed.title.length <= 256);
   assert.ok(embed.fields.every(field => field.value.length <= 1024));
   assert.deepEqual(update.mock.calls[0].arguments, ['ticket', { triageChannelId: channel.id, triageMessageId: 'msg' }]);
@@ -240,4 +241,64 @@ test('matching forum posts stay local, unrelated and foreign summaries never rea
   sibling.summary = classification.summary;
   assert.equal((await findMatchingIssue(classification, 'Calendar', scope)).issue.id, 'sibling');
   assert.equal(request.mock.callCount(), 0);
+});
+
+test('suggestions are saved verbatim and the classification hint stays out of the report', async t => {
+  const { handleReaction } = require('../src/triggers/reaction');
+  const { message, classify, save } = setup(t);
+  message.channel.isThread = () => false;
+  message.content = 'Add a monthly view';
+  classify.mock.mockImplementation(async ({ text }) => agent.fallbackClassification(text, 'offline'));
+  await handleReaction({ message, emoji: { name: '💡' }, count: 1 }, { bot: false });
+  await timers.setImmediate();
+  const [request] = classify.mock.calls[0].arguments;
+  assert.equal(request.triggerHint, 'suggestion');
+  assert.equal(request.text, message.content);
+  assert.equal(save.mock.calls[0].arguments[0].text, message.content);
+  assert.equal(save.mock.calls[0].arguments[0].category, 'suggestion');
+  const response = message.reply.mock.calls[0].arguments[0];
+  assert.equal(response.embeds[0].data.title, 'Report saved');
+  assert.doesNotMatch(JSON.stringify(response), /Agent fallback|offline|SUGGESTION\/FEATURE|Issue ID/);
+});
+
+test('the follow-up question and saved report arrive in one message', async t => {
+  const { message, classify } = setup(t);
+  message.channel.isThread = () => true;
+  message.channel.send = t.mock.fn(async () => {});
+  classify.mock.mockImplementation(async () => ({ ...classification, follow_up: 'Which calendar?' }));
+  t.mock.method(firestore, 'updateIssueThreadId', async () => {});
+  await processIssue(message, message.content);
+  assert.equal(message.channel.send.mock.callCount(), 1);
+  const [reply] = message.channel.send.mock.calls[0].arguments;
+  assert.equal(reply.content, `<@${message.author.id}> Which calendar?`);
+  assert.deepEqual(reply.allowedMentions, { parse: [], users: [message.author.id] });
+  assert.doesNotMatch(JSON.stringify(reply.embeds), /Which calendar|Issue ID/);
+});
+
+test('queue overload tells the new reporter to retry and preserves all accepted reports in order', async t => {
+  const { enqueue } = require('../src/services/queue');
+  const message = { reply: t.mock.fn(async () => {}) };
+  const processed = [];
+  let release;
+  enqueue(message, () => new Promise(resolve => { release = resolve; }));
+  for (let i = 0; i < 51; i++) await enqueue(message, async () => { processed.push(i); });
+  release();
+  await timers.setImmediate();
+  assert.deepEqual(processed, Array.from({ length: 50 }, (_, index) => index));
+  assert.equal(message.reply.mock.callCount(), 1);
+  assert.match(message.reply.mock.calls[0].arguments[0].content, /not saved/);
+});
+
+test('links point to the original Discord location and are omitted for analysis records', () => {
+  const issue = { guildId: 'g', channelId: 'c', threadId: 't', messageId: 'm' };
+  assert.equal(triage.issueMessageUrl(issue), 'https://discord.com/channels/g/c/m');
+  assert.equal(triage.issueMessageUrl({ ...issue, source: 'recovered' }), 'https://discord.com/channels/g/t/m');
+  for (const source of ['forum', 'feedback-scrape', 'feedback-triage']) {
+    assert.equal(triage.issueMessageUrl({ ...issue, source }), 'https://discord.com/channels/g/m/m');
+  }
+  for (const source of ['mcp', 'feedback']) assert.equal(triage.issueMessageUrl({ ...issue, source }), null);
+  const legacy = { ...issue, messageId: 'feedback-123', channelId: 'feedback-analysis', text: 'Calendar\nDetails' };
+  const embed = triage.buildIssueEmbed(legacy, 'ticket').toJSON();
+  assert.equal(embed.title, 'Calendar');
+  assert.doesNotMatch(JSON.stringify(embed), /discord.com|no reasoning|unknown/);
 });

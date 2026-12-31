@@ -1,3 +1,4 @@
+const { recipeTitle } = require('../recipes/public');
 const { isPublicChannel } = require('../utils/publicChannel');
 const { ChannelType, EmbedBuilder } = require('discord.js');
 const { getConfig } = require('../config/config');
@@ -6,14 +7,10 @@ const { extractLinks, findApprovalChannel, createRecipeImporter, getForumTags } 
 const { getStarterMessage } = require('../utils/getStarterMessage');
 
 async function handleAutoScrape(thread) {
-  // Check if autoscrape is enabled
-  const enabled = getConfig('autoscrape_recipes_enabled');
-  if (!enabled) return;
+  if (!getConfig('autoscrape_recipes_enabled')) return;
 
-  // Only handle forum channel threads
   if (thread.parent?.type !== ChannelType.GuildForum || !isPublicChannel(thread)) return;
 
-  // Check if this is a show-and-tell forum
   const parentName = thread.parent.name.toLowerCase();
   if (!parentName.includes('show-and-tell')) return;
 
@@ -30,19 +27,14 @@ async function handleAutoScrape(thread) {
     return;
   }
 
-  const text = starterMessage.content.trim();
-  const urls = extractLinks(text);
+  const urls = extractLinks(starterMessage.content);
   if (urls.length === 0) return;
 
   const autoApprove = getConfig('autoscrape_recipes_auto_approve') || false;
 
-  // Find approval channel (only needed if not auto-approving)
-  let approvalChannel = null;
-  if (!autoApprove) {
-    approvalChannel = findApprovalChannel(thread.guild);
-    if (!approvalChannel) {
-      console.warn('Auto-scrape: no approval channel found, recipes will be saved as pending without approval embed');
-    }
+  const approvalChannel = autoApprove ? null : findApprovalChannel(thread.guild);
+  if (!autoApprove && !approvalChannel) {
+    console.warn('Auto-scrape: no private review channel configured. Check /recipes pending.');
   }
 
   // Resolve the poster's name
@@ -54,7 +46,7 @@ async function handleAutoScrape(thread) {
     posterName = starterMessage.author?.username || 'unknown';
   }
 
-  const importRecipe = createRecipeImporter(await firestore.getAllRecipes(500), {
+  const { importLinks, stats } = createRecipeImporter(await firestore.getAllRecipes(500), {
     guildId: thread.guild.id,
     reviewer: autoApprove ? { username: 'Auto-Scrape', id: null } : null,
     approvalChannel,
@@ -65,52 +57,38 @@ async function handleAutoScrape(thread) {
     forumTags: getForumTags(thread, thread.parent),
     sharedBy: { id: thread.ownerId, name: posterName, sharedAt: new Date().toISOString() },
   };
-  const addedRecipes = [];
-  for (const url of urls) {
-    const recipe = await importRecipe(url, starterMessage, context);
-    if (recipe) addedRecipes.push(recipe);
+  await importLinks(starterMessage, context, urls);
+  const { saved: addedRecipes, failed, duplicates, missedAlerts } = stats;
+  const added = addedRecipes.length;
+  console.log(`Auto-scrape saved ${added}, skipped ${duplicates} duplicates, failed ${failed}, missed ${missedAlerts} review alerts.`);
+  if (!added && !failed) return;
+
+  const recipeLines = addedRecipes.slice(0, 5).map(r => {
+    const src = r.source ? ` \`${r.source}\`` : '';
+    return `- [${recipeTitle(r).slice(0, 60)}](${r.url})${src}`;
+  });
+  if (addedRecipes.length > 5) {
+    recipeLines.push(`_...and ${addedRecipes.length - 5} more_`);
   }
 
-  const added = addedRecipes.length;
-  const skipped = urls.length - added;
-  if (added > 0) {
-    console.log(`Auto-scrape: added ${added} recipe(s), skipped ${skipped} duplicate(s) from #${thread.parent.name} post "${thread.name}"`);
+  const summary = [
+    `${autoApprove ? 'Approved' : 'Saved for review'}: **${added}**`,
+    duplicates ? `Duplicate links: **${duplicates}**` : '',
+    failed ? `Couldn’t import: **${failed}**. Please retry those links with \`/recipes add\`.` : '',
+  ].filter(Boolean);
+  const embed = new EmbedBuilder()
+    .setColor(failed ? 0xffa500 : autoApprove ? 0x2ecc71 : 0xf0c840)
+    .setTitle('Recipe import results')
+    .setDescription([...summary, '', ...recipeLines].join('\n').trim().slice(0, 4096))
+    .setTimestamp();
 
-    // Notify the user in the thread
-    const statusText = autoApprove
-      ? 'automatically added to the recipe collection'
-      : 'submitted for approval';
-
-    const recipeLines = addedRecipes.slice(0, 5).map(r => {
-      const src = r.source ? ` \`${r.source}\`` : '';
-      return `- [${(r.title || 'Untitled').slice(0, 60)}](${r.url})${src}`;
+  try {
+    await thread.send({
+      embeds: [embed],
+      allowedMentions: { parse: [] },
     });
-    if (addedRecipes.length > 5) {
-      recipeLines.push(`_...and ${addedRecipes.length - 5} more_`);
-    }
-
-    const description = (
-      `Found **${added}** recipe link${added !== 1 ? 's' : ''} in your post — ${statusText}.\n\n` +
-      recipeLines.join('\n')
-    ).slice(0, 4096);
-
-    const embed = new EmbedBuilder()
-      .setColor(autoApprove ? 0x2ecc71 : 0xf0c840)
-      .setTitle(autoApprove ? 'Recipes Added' : 'Recipes Submitted for Approval')
-      .setDescription(description)
-      .setFooter({ text: autoApprove ? 'Live on the recipe page now' : 'A moderator will review shortly' })
-      .setTimestamp();
-
-    try {
-      await thread.send({
-        embeds: [embed],
-        allowedMentions: { parse: [] },
-      });
-    } catch (err) {
-      console.error('Auto-scrape: failed to send notification in thread:', err.message);
-    }
-  } else if (skipped > 0) {
-    console.log(`Auto-scrape: all ${skipped} link(s) were duplicates from #${thread.parent.name} post "${thread.name}"`);
+  } catch (err) {
+    console.error('Auto-scrape: failed to send notification in thread:', err.message);
   }
 }
 

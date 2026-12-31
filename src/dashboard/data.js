@@ -16,9 +16,9 @@ function queryLimit(value, fallback) {
 }
 
 function publicRecipePage(records, { tag, source, search }) {
-  const tagFilter = tag?.toLowerCase();
-  const sourceFilter = source?.toLowerCase();
-  const query = search?.toLowerCase();
+  const tagFilter = tag?.trim().toLowerCase();
+  const sourceFilter = source?.trim().toLowerCase();
+  const query = search?.trim().toLowerCase();
   const recipes = [];
   const contributors = new Set();
   for (const record of records) {
@@ -26,7 +26,8 @@ function publicRecipePage(records, { tag, source, search }) {
     if (!recipe) continue;
     if (tagFilter && !recipe.tags.some(t => t.toLowerCase() === tagFilter)) continue;
     if (sourceFilter && recipe.source.toLowerCase() !== sourceFilter) continue;
-    if (query && ![recipe.title, recipe.description, ...recipe.tags].some(value => value.toLowerCase().includes(query))) continue;
+    if (query && ![recipe.title, recipe.description, recipe.source, recipe.referCode, ...recipe.tags]
+      .some(value => value?.toLowerCase().includes(query))) continue;
     recipes.push(recipe);
     if (Array.isArray(record.sharedBy)) {
       for (const user of record.sharedBy) {

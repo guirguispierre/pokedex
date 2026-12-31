@@ -1,5 +1,7 @@
 const { getConfig } = require('../config/config');
 const { hasOpenRouterConfig } = require('../config/featureGates');
+const { IDENTITY_DISCLOSURE } = require('./receipt');
+const { MAX_QUESTION_TURNS } = require('./threadDecision');
 
 const OPENROUTER_URL = 'https://openrouter.ai/api/v1/chat/completions';
 
@@ -38,52 +40,29 @@ function parseJsonContent(content) {
   return JSON.parse(fenced ? fenced[1] : text);
 }
 
-function unclassified(text, reason = 'OpenRouter disabled: OPENROUTER_API_KEY is missing', raw = null) {
+function unclassified(text, raw = null) {
   return {
     priority: 'unclassified',
     category: 'other',
     summary: String(text || '').slice(0, 100),
-    reasoning: reason,
+    reasoning: 'Automatic classification was unavailable.',
     raw,
   };
 }
 
-function buildSystemPrompt() {
+function buildSystemPrompt(suggestion) {
   const priorities = getConfig('priorities');
   const categories = getConfig('categories');
 
-  return `You are Pokedex, a smart issue triage bot for poke.com's Discord community. You deeply understand the platform and its common issues.
+  return `Classify a Discord report about poke.com, a messaging assistant with app integrations and workflow templates called Recipes.
+${suggestion === true ? 'Treat this report as a suggestion or feature request.' : ''}
 
-## Platform Context
-poke.com is an AI assistant that lives inside messaging apps (iMessage, WhatsApp, SMS). It acts as a proactive digital companion that:
-- Connects to users' email, calendar, files, and productivity tools
-- Integrates with services like Gmail, Outlook, Google Calendar, Notion, Linear, GitHub, Asana, Todoist, Ramp, Netlify, Vercel, Supabase
-- Drafts replies, manages invoices, reschedules meetings, books travel
-- Uses "Recipes" — pre-built workflow templates for common tasks
-- Learns user preferences and context to provide personalized assistance
-- Operates through natural text conversations in chat apps
-
-## Common Issue Patterns
-- Messaging integration bugs (iMessage/WhatsApp not receiving responses, delayed replies, messages not sending)
-- Third-party connection failures (Gmail sync broken, calendar not updating, GitHub/Linear integration disconnected)
-- AI response quality (wrong context, hallucinated info, ignored preferences, bad suggestions)
-- Recipe/workflow issues (recipes not triggering, wrong actions taken, automation failures)
-- Account/auth issues (login problems, OAuth failures, can't connect services)
-- Performance (slow responses, timeouts, assistant not responding)
-- Privacy/security concerns (data access questions, unauthorized actions, wrong data shown)
-- Billing/subscription issues
-
-## Your Job
-Analyze the user's message and classify the issue. If the report is vague or missing critical info, include a follow-up question.
-
-Return ONLY valid JSON with these exact fields:
-{
-  "priority": one of [${priorities.map(p => `"${p}"`).join(', ')}],
-  "category": one of [${categories.map(c => `"${c}"`).join(', ')}],
-  "summary": "One-line summary of the issue",
-  "reasoning": "Brief explanation of why you chose this priority and category",
-  "follow_up": "A follow-up question to ask the user for more details, or null if the report is clear enough"
-}
+Return a JSON object with these fields.
+- priority must be one of ${priorities.join(', ')}.
+- category must be one of ${categories.join(', ')}.
+- summary is a single sentence describing the issue.
+- reasoning briefly explains the classification using the supplied evidence.
+- follow_up is one question for the reporter if a critical detail is missing, otherwise null.
 
 ## Priority Guidelines
 - **critical**: Data loss, security/privacy breach, unauthorized actions taken, billing charged incorrectly, assistant taking destructive actions
@@ -101,31 +80,31 @@ function validateResponse(parsed) {
   if (!parsed || typeof parsed !== 'object') return false;
   if (!priorities.includes(parsed.priority)) return false;
   if (!categories.includes(parsed.category)) return false;
-  if (typeof parsed.summary !== 'string') return false;
+  if (typeof parsed.summary !== 'string' || !parsed.summary.trim()) return false;
   if (typeof parsed.reasoning !== 'string') return false;
   // follow_up is optional — can be string or null
   if (parsed.follow_up !== null && parsed.follow_up !== undefined && typeof parsed.follow_up !== 'string') return false;
   return true;
 }
 
-async function classifyIssue(text) {
+async function classifyIssue(text, { suggestion = false } = {}) {
   if (!hasOpenRouterConfig()) return unclassified(text);
 
   let content;
   try {
-    content = await requestJsonContent('Poke Issue Triage Bot', buildSystemPrompt(), text);
+    content = await requestJsonContent('Poke Issue Triage Bot', buildSystemPrompt(suggestion), text);
   } catch (err) {
     console.error('OpenRouter request failed:', err.message);
-    return unclassified(text, `Error: ${err.message}`);
+    return unclassified(text);
   }
 
   let parsed;
   try {
     parsed = parseJsonContent(content);
   } catch {
-    return unclassified(text, 'AI response was not valid JSON', content);
+    return unclassified(text, content);
   }
-  if (!validateResponse(parsed)) return unclassified(text, 'AI response had invalid fields', content);
+  if (!validateResponse(parsed)) return unclassified(text, content);
   return { ...parsed, raw: null };
 }
 
@@ -149,8 +128,8 @@ async function evaluateIssueContext(issue, conversationHistory, extraHint) {
   const systemPrompt = `You are Pokedex, an automated triage bot for poke.com's Discord. Your sole job is to gather just enough context from the original reporter so a developer can investigate, then file the report.
 
 ## Current Issue
-- Summary: ${issue.summary}
-- Priority: ${issue.priority}
+- Summary: ${issue.summary || issue.text?.slice(0, 150) || 'No report text'}
+- Priority: ${issue.priority || 'unclassified'}
 - Category: ${(issue.category || 'other').replace(/_/g, ' ')}
 - Original report: ${(issue.text || '').slice(0, 500)}
 
@@ -158,21 +137,21 @@ async function evaluateIssueContext(issue, conversationHistory, extraHint) {
 For this category, good reports usually include: ${checklist}
 
 ## IDENTITY
-If no [BOT] message has appeared yet in the transcript, your reply MUST begin with: "I'm pokedex, an automated bot that collects bug details for the engineering team. I'm not support — I'll ask 1–3 quick questions, then file your report. A human follows up from there."
+If no [BOT] message has appeared yet in the transcript, begin your first nonempty reply with "${IDENTITY_DISCLOSURE}"
 Never claim to be human. Never omit this introduction when it is the first [BOT] turn.
 
 ## WHOSE MESSAGES MATTER
 Each transcript line is tagged [OP], [MOD], [OTHER], or [BOT].
 - ONLY [OP] lines are bug information.
-- [MOD] and [OTHER] lines are context for your awareness but must NOT drive your questions, summaries, contextFields, distinctBugs, or receipt.
+- [MOD] and [OTHER] lines are context for your awareness but must NOT drive your questions, summaries, contextFields, or distinctBugs.
 - Never direct a question at [MOD] or [OTHER]. Stay silent toward them — respond only to [OP].
 
 ## CORE LOOP (evaluate after each [OP] message)
 Ask yourself:
 1. Do you have expected behavior, actual behavior, feature area, and frequency — all from [OP] lines?
 2. Is the [OP] expressing frustration or urgency?
-3. Have you already asked 2 or more questions in this conversation?
-If YES to any of the above → set shouldFile=true and produce a receipt. Otherwise ask ONE question (askedQuestion=true). Bias toward filing early rather than asking more questions.
+3. Have you already asked ${MAX_QUESTION_TURNS} questions in this conversation?
+If YES to any of the above, set shouldFile=true. Otherwise ask ONE question (askedQuestion=true). Bias toward filing early rather than asking more questions.
 
 ## QUESTION RULES
 - One question per message — never two at once.
@@ -186,55 +165,32 @@ Do not echo the user's message back as a mid-thread summary.
 
 ## OFF-LIMITS
 Do not diagnose, offer workarounds, explain how poke.com works, or make promises.
-If the [OP] asks a support question, respond with exactly: "That's a human question — I've flagged it on the ticket."
+If the [OP] asks a support question, explain that you can collect bug details but cannot provide support.
+Never promise a response or claim someone was notified.
 
 ## MULTIPLE BUGS
-If the [OP]'s messages surface 2 or more distinct bugs, populate distinctBugs with one entry per bug (each with summary, expected, actual, feature, frequency).
+If the [OP]'s messages surface 2 or more distinct bugs, populate distinctBugs with one entry per bug (each with summary, expected, actual, feature, frequency). Put the original bug first and use its details for contextFields.
 
 ## FILING
 When shouldFile=true:
 - Set responseMode="reply", askedQuestion=false.
 - Fill contextFields with values from [OP] lines only.
-- Fill receipt with {issue, expected, actual, scope, expectedResponse}.
-- Keep the reply field short or empty — the code renders the user-facing receipt from the receipt object.
+- Leave reply empty. The bot confirms filing with actual ticket numbers after saving the reports.
 
 ## OTHER RULES
 - responseMode: "ignore" for thanks, "ok", emoji-only, or third-party chatter. "react" when the [OP] confirms info without needing a reply. "reply" when a response is warranted.
 - Return reclassify: true when new [OP] info could change priority or category.
 - Mark complete: true ONLY when a developer would have enough to start without further questions.
 - Only mark resolved: true when the [OP] unambiguously indicates resolution (e.g., "solved", "fixed", "nvm works now"). Hedged phrases like "we need this fixed" do NOT count.
-- If unsure whether resolved, set resolved: false AND responseMode: "reply" with reply: "sounds like this is working now — should I close this out?"
+- If the reporter suggests it may be fixed but is unsure, leave resolved false and ask whether the issue is resolved.
 ${extraHint ? `\n## Additional Instruction\n${extraHint}` : ''}
 
-Return ONLY valid JSON — no markdown, no explanation, no code fences:
-{
-  "complete": boolean,
-  "missing": ["list of what is still needed, or empty array"],
-  "responseMode": "ignore" | "react" | "reply",
-  "reply": "what to say to the [OP]" or null,
-  "triageUpdate": "new context summary for the engineering triage embed" or null,
-  "reclassify": boolean,
-  "resolved": boolean,
-  "resolvedReason": "one-line reason" or null,
-  "askedQuestion": boolean — true when your reply contains a question directed at the [OP],
-  "shouldFile": boolean — true when you have enough context to file or have hit the question limit,
-  "contextFields": {
-    "expected": "what the [OP] expected to happen" or null,
-    "actual": "what actually happened" or null,
-    "feature": "the feature or area involved" or null,
-    "frequency": "how often it happens (always, sometimes, once)" or null
-  },
-  "distinctBugs": [
-    { "summary": "...", "expected": "...", "actual": "...", "feature": "...", "frequency": "..." }
-  ],
-  "receipt": {
-    "issue": "one-line description of the filed issue",
-    "expected": "expected behavior",
-    "actual": "actual behavior",
-    "scope": "who/what is affected",
-    "expectedResponse": "what the reporter wants to happen next"
-  } or null
-}`;
+Return a JSON object with these fields.
+- responseMode is ignore, react or reply. Set reply to the message text or null.
+- Set the booleans complete, reclassify, resolved, askedQuestion and shouldFile according to the rules above.
+- triageUpdate summarizes new details for staff. resolvedReason briefly explains a confirmed resolution. Use null if absent.
+- contextFields contains expected, actual, feature and frequency as strings. Set missing details to null.
+- distinctBugs is an array of objects with a summary and the same four fields. Use [] for a single report.`;
 
   try {
     const content = await requestJsonContent('Pokedex Context Evaluator', systemPrompt, `Conversation so far:\n${transcript}`);
@@ -248,14 +204,12 @@ Return ONLY valid JSON — no markdown, no explanation, no code fences:
 function normalizeEvaluation(parsed = {}) {
   parsed = parsed || {};
   const cf = parsed.contextFields || {};
-  const str = (v) => (typeof v === 'string' && v.trim() ? v : null);
+  const str = (v) => (typeof v === 'string' && v.trim() ? v.trim() : null);
   return {
     complete: parsed.complete === true,
-    missing: Array.isArray(parsed.missing) ? parsed.missing : [],
-    responseMode: ['ignore', 'react', 'reply'].includes(parsed.responseMode) ? parsed.responseMode : 'react',
-    shouldReply: parsed.responseMode === 'reply',
-    reply: typeof parsed.reply === 'string' ? parsed.reply : null,
-    triageUpdate: typeof parsed.triageUpdate === 'string' ? parsed.triageUpdate : null,
+    responseMode: ['ignore', 'react', 'reply'].includes(parsed.responseMode) ? parsed.responseMode : 'ignore',
+    reply: str(parsed.reply),
+    triageUpdate: str(parsed.triageUpdate),
     reclassify: parsed.reclassify === true,
     resolved: parsed.resolved === true,
     resolvedReason: typeof parsed.resolvedReason === 'string' ? parsed.resolvedReason : null,
@@ -268,7 +222,6 @@ function normalizeEvaluation(parsed = {}) {
       frequency: str(cf.frequency),
     },
     distinctBugs: Array.isArray(parsed.distinctBugs) ? parsed.distinctBugs.filter(b => str(b?.summary)) : [],
-    receipt: (parsed && typeof parsed.receipt === 'object' && !Array.isArray(parsed.receipt) && parsed.receipt) || null,
   };
 }
 

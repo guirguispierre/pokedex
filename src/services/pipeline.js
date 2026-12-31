@@ -15,14 +15,20 @@ async function appendToExisting(issueId, text) {
   }
 }
 
+function replyWithHelp(message) {
+  const content = firestore.isEnabled()
+    ? `Mention me with what happened and what you expected. Leave out passwords and private information.\n` +
+      `React with ${getConfig('emoji_trigger')} to report a bug or ${getConfig('suggestion_emoji')} to suggest a change.\n` +
+      'Check your reports with `/issue mine`. Use `/help` for more commands.'
+    : 'Issue reporting is unavailable on this server. Use `/help` to see the commands.';
+  return message.reply({ content, allowedMentions: { parse: [], repliedUser: false } });
+}
+
 async function handleMentionType(message, text, classification) {
   if (classification.mentionType === 'chatter') return true;
 
   if (classification.mentionType === 'question_to_bot') {
-    await message.reply({
-      content: "I do bug triage for poke.com — if you have a bug or suggestion, describe it and I'll log it. Try `/help` for commands.",
-      allowedMentions: { parse: [], repliedUser: false },
-    });
+    await replyWithHelp(message);
     return true;
   }
 
@@ -49,6 +55,9 @@ async function processIssue(message, text, opts = {}) {
   const attachments = collectAttachments(message.attachments);
   const report = { ...context, guild: message.guild, channel: message.channel, messageId: message.id };
   const classification = await classifyReport(text, attachments, report, opts);
+  if (opts.trigger === 'suggestion' && classification.priority === 'unclassified') {
+    classification.category = 'suggestion';
+  }
 
   if (!opts.force) {
     if (opts.trigger === 'mention' && await handleMentionType(message, text, classification)) return null;
@@ -58,7 +67,7 @@ async function processIssue(message, text, opts = {}) {
         match.issue.id, `[Duplicate report by ${message.author.username}]: ${message.content}`,
       );
       if (linked) {
-        await handleDuplicate(message, match.score);
+        await handleDuplicate(message);
         return null;
       }
     }
@@ -108,9 +117,10 @@ async function acknowledgeIssue(message, classification, issueId) {
   const color = triage.priorityColor(classification.priority);
   const ackEmbed = new EmbedBuilder()
     .setColor(color)
-    .setTitle(`${classification.priority.toUpperCase()} — ${classification.category.replace(/_/g, ' ')}`)
-    .setDescription(classification.summary.slice(0, 4096))
-    .setFooter({ text: `Issue ID: ${issueId}` });
+    .setTitle(classification.priority === 'unclassified'
+      ? 'Report saved'
+      : `${classification.priority.toUpperCase()} — ${classification.category.replace(/_/g, ' ')}`)
+    .setDescription(classification.summary.slice(0, 4096));
 
   if (classification.follow_up) {
     const thread = message.channel.isThread?.() ? message.channel : await message.startThread({
@@ -120,35 +130,33 @@ async function acknowledgeIssue(message, classification, issueId) {
 
     await firestore.updateIssueThreadId(issueId, thread.id);
 
-    ackEmbed.addFields({ name: 'Follow-up', value: classification.follow_up.slice(0, 1024) });
-    await thread.send({ embeds: [ackEmbed] });
     await thread.send({
+      embeds: [ackEmbed],
       content: `<@${message.author.id}> ${classification.follow_up}`.slice(0, 2000),
-      allowedMentions: { users: [message.author.id] },
+      allowedMentions: { parse: [], users: [message.author.id] },
     });
   } else {
     await message.reply({ embeds: [ackEmbed] });
   }
 }
 
-async function handleDuplicate(message, score) {
+async function handleDuplicate(message) {
   // Keep internal issue IDs, summaries and reporter details out of public replies and button IDs.
   const embed = new EmbedBuilder()
-    .setTitle('🔁 Possible Duplicate Detected')
+    .setTitle('Report linked')
     .setColor(0xffa500)
-    .setDescription('This looks similar to an existing issue. You can still file a separate report.')
-    .addFields({ name: 'Match Confidence', value: `${Math.round(score * 100)}%`, inline: true })
+    .setDescription('I added your message to a similar report. If this is a different problem, you can also file it separately.')
     .setTimestamp();
 
   const row = new ActionRowBuilder().addComponents(
     new ButtonBuilder()
       .setCustomId(`dupe_confirm_${message.id}`)
-      .setLabel('Yes, same issue')
+      .setLabel('Keep linked')
       .setEmoji('✅')
       .setStyle(ButtonStyle.Success),
     new ButtonBuilder()
       .setCustomId(`dupe_new_${message.id}`)
-      .setLabel('No, create new issue')
+      .setLabel('File separately')
       .setEmoji('🆕')
       .setStyle(ButtonStyle.Primary),
   );
@@ -156,4 +164,4 @@ async function handleDuplicate(message, score) {
   await message.reply({ embeds: [embed], components: [row], allowedMentions: { parse: [], repliedUser: false } });
 }
 
-module.exports = { processIssue, processIssueForced };
+module.exports = { processIssue, processIssueForced, replyWithHelp };

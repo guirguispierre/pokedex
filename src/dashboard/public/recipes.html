@@ -144,6 +144,8 @@
       flex-wrap: wrap;
     }
 
+    #result-count { align-self: center; color: var(--text-dim); font-size: 0.9rem; }
+
     .search-box {
       flex: 1;
       min-width: 240px;
@@ -352,14 +354,14 @@
     <div class="header">
       <div>
         <h1>Community Recipes</h1>
-        <div class="subtitle">Shared by the community in #show-and-tell</div>
+        <div class="subtitle">Browse up to 500 approved recipes, ranked by shares.</div>
       </div>
     </div>
 
     <div class="stats-bar" id="stats">
       <div class="stat-card glass">
         <div class="number" id="stat-total">-</div>
-        <div class="label">Total Recipes</div>
+        <div class="label">Recipes loaded</div>
       </div>
       <div class="stat-card glass">
         <div class="number" id="stat-sources">-</div>
@@ -376,7 +378,8 @@
     </div>
 
     <div class="controls">
-      <input type="text" class="search-box" id="search" placeholder="Search recipes by name, tag, or source...">
+      <input type="text" class="search-box" id="search" placeholder="Search by name, tag, source, or code">
+      <span id="result-count" aria-live="polite"></span>
     </div>
 
     <div class="tag-filters" id="tag-filters"></div>
@@ -458,13 +461,14 @@
           .some(value => value?.toLowerCase().includes(query));
       });
 
+      document.getElementById('result-count').textContent = `Showing ${filtered.length} of ${allRecipes.length}`;
       const container = document.getElementById('content');
 
       if (filtered.length === 0) {
         container.innerHTML = `
           <div class="empty-state">
             <h2>No recipes found</h2>
-            <p>${allRecipes.length === 0 ? 'Use /recipes scrape in Discord to import recipes from #show-and-tell' : 'Try a different search or filter'}</p>
+            <p>${allRecipes.length === 0 ? 'There are no approved recipes to display yet.' : 'Try a different search or filter.'}</p>
           </div>`;
         return;
       }
@@ -474,8 +478,8 @@
 
     function recipeCard(r) {
       const url = webUrl(r.url);
-      const title = escapeHtml((r.title || 'Untitled Recipe').slice(0, 80));
-      const desc = r.description ? escapeHtml(r.description.slice(0, 150)) : '';
+      const title = escapeHtml(r.title);
+      const desc = r.description === r.title ? '' : escapeHtml(r.description);
       const source = r.source ? `<span class="source-badge">${escapeHtml(r.source)}</span>` : '';
       const shares = r.shareCount > 1 ? `<span class="shares"><strong>${r.shareCount}</strong> shares</span>` : '';
       const code = r.referCode ? `<span class="refer-code"><code>${escapeHtml(r.referCode)}</code></span>` : '';

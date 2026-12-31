@@ -1,160 +1,126 @@
-const { SlashCommandBuilder, EmbedBuilder } = require('discord.js');
+const {
+  SlashCommandBuilder, EmbedBuilder, ApplicationCommandOptionType, ApplicationCommandType,
+  MessageFlags, PermissionsBitField,
+} = require('discord.js');
+const { loadCommands } = require('../commandLoader');
+const { getConfig } = require('../config/config');
 
-const commandData = new SlashCommandBuilder()
-  .setName('help')
-  .setDescription('Show all Pokedex commands')
-  .addStringOption(opt =>
-    opt.setName('category')
-      .setDescription('Show commands from a specific category')
-      .setRequired(false)
-      .addChoices(
-        { name: 'Issues & Triage', value: 'issues' },
-        { name: 'Moderation', value: 'mod' },
-        { name: 'Community', value: 'community' },
-        { name: 'Fun & Utility', value: 'fun' },
-        { name: 'Settings', value: 'settings' },
-      ));
-
-const CATEGORIES = {
+const categories = {
   issues: {
-    title: '🐛 Issues & Triage',
-    commands: [
-      '`/issue mine` — See your reports privately',
-      '`/issue status` and `/feedback status` — See aggregate counts',
-      '',
-      '**Report an issue**',
-      'Mention **@Pokedex** or react with 🐛 for a bug or 💡 for a suggestion.',
-      'Reports, replies and images may be stored and sent to an AI provider. Leave out credentials and private details.',
-      '`/exclude last <n>|on|off` — Exclude your own messages from context',
-      '`/addcontext <text>` — Add details as the original reporter in your issue thread',
-      'Right-click your message and choose Apps to add it to your report or exclude it.',
-      '',
-      '**Staff with Manage Messages**',
-      '`/issue view <id>` — View full issue details',
-      '`/issue list [filter]` — List open issues',
-      '`/issue search <query>` — Search saved issues',
-      '`/issue close <id>` and `/issue reopen <id>` — Change issue status',
-      '`/issue assign <id> [user]` — Assign ownership',
-      '`/issue note <id> <note>` — Add an internal note',
-      '`/merge <target> <sources>` — Merge multiple issues into one',
-      '`/feedback analyze` and `/feedback-triage` — Review feedback',
-      '`/exclude status|clear` — Manage thread exclusions',
-      '`/backfill-numbers` requires Manage Server.',
-    ],
+    name: 'Issues & Triage',
+    commands: ['pokedexbug', 'addcontext', 'exclude', 'issue', 'feedback', 'feedback-triage', 'merge', 'backfill-numbers'],
   },
   mod: {
-    title: '🛡️ Moderation',
-    commands: [
-      '`/warn add <user> <reason>` — Warn a user',
-      '`/warn list <user>` — View infraction history',
-      '`/warn remove <id>` — Remove a warning by ID',
-      '`/warn clear <user>` — Clear all warnings',
-      '`/mute <user> <duration> [reason]` — Temporarily mute a user (Discord timeout)',
-      '`/unmute <user> [reason]` — Clear a user\'s timeout',
-      '`/kick <user> [reason]` — Kick a user from the server',
-      '`/ban <user> [reason] [delete_days]` — Ban a user',
-      '`/purge <amount> [user]` — Bulk delete messages (1-100)',
-      '`/slowmode <seconds> [channel]` — Set channel slowmode',
-      '`/lock [channel] [reason]` — Lock a channel',
-      '`/unlock [channel]` — Unlock a channel',
-      '`/deletethread [thread] [reason]` — Delete a thread',
-    ],
+    name: 'Moderation',
+    commands: ['warn', 'mute', 'unmute', 'kick', 'ban', 'purge', 'slowmode', 'lock', 'unlock', 'lockall', 'unlockall', 'deletethread'],
   },
+  automod: { name: 'AutoMod', commands: ['automod'] },
   community: {
-    title: '🎉 Community',
-    commands: [
-      '`/starboard setup <channel>` — Set the starboard channel',
-      '`/starboard threshold <count>` — Stars needed to post (default 3)',
-      '`/starboard status` — View starboard settings',
-      '`/poll <question> <options>` — Create a reaction poll',
-      '`/welcome channel <channel>` — Set welcome/goodbye channel',
-      '`/welcome message <text>` — Custom welcome message',
-      '`/welcome goodbye <text>` — Custom goodbye message',
-      '`/welcome toggle <type> <on/off>` — Enable/disable',
-      '`/welcome status` — View settings',
-      '`/reactionrole setup` — Create a reaction role menu',
-      '`/giveaway start <prize> <duration>` — Start a giveaway',
-      '`/giveaway reroll <message_id>` — Re-pick a winner',
-      '`/suggest idea <text>` — Submit a suggestion',
-      '`/suggest status <id> <status>` — Update suggestion status',
-      '`/suggest channel <channel>` — Set suggestions channel',
-    ],
+    name: 'Community',
+    commands: ['poll', 'suggest', 'color', 'reactionrole', 'giveaway', 'raffle', 'starboard', 'welcome'],
   },
+  recipes: { name: 'Recipes', commands: ['recipes', 'autoscrape'] },
   fun: {
-    title: '🎮 Fun & Utility',
-    commands: [
-      '`/level check [user]` — View XP, level, and rank',
-      '`/level top [limit]` — Server XP leaderboard',
-      '`/graveyard board [limit]` — Most deleted messages (shown to everyone)',
-      '`/graveyard check [user]` — Deleted-message count for a user',
-      '`/afk [reason]` — Toggle AFK status',
-      '`/serverinfo` — Server stats and member counts',
-      '`/leaderboard [type]` — Top bug reporters & stats',
-      '`/ping` — Bot latency, uptime, and version',
-      '`/changelog` — View recent bot updates',
-    ],
+    name: 'Fun & Utility',
+    commands: ['level', 'graveyard', 'afk', 'leaderboard', 'status', 'serverinfo', 'ping', 'changelog', 'creator', 'help'],
   },
-  settings: {
-    title: '⚙️ Settings',
-    commands: [
-      '`/config list` — View all current settings',
-      '`/config get <key>` — View a specific setting',
-      '`/config set <key> <value>` — Change a setting',
-      '`/config reset <key>` — Reset to default',
-      '',
-      '**Available settings:**',
-      '`model` — AI model for classification',
-      '`triage_channel` — Channel for issue embeds',
-      '`emoji_trigger` — Emoji that triggers issue reporting',
-      '`suggestion_emoji` — Emoji for suggestions',
-      '`output_mode` — embed, summary, or both',
-      '`acknowledge` — Reply to reporter (true/false)',
-      '`summary_interval` — Digest frequency (daily/weekly)',
-      '`level_announce` — Show level-ups in chat (true/false)',
-    ],
-  },
+  settings: { name: 'Settings', commands: ['config', 'xp-reindex'] },
 };
 
-async function execute(interaction) {
-  const category = interaction.options.getString('category');
+const data = new SlashCommandBuilder()
+  .setName('help')
+  .setDescription('Browse commands, options and required permissions')
+  .addStringOption(opt => opt.setName('category')
+    .setDescription('Choose a category for details')
+    .addChoices(...Object.entries(categories).map(([value, { name }]) => ({ name, value }))));
 
-  if (category) {
-    const cat = CATEGORIES[category];
-    const embed = new EmbedBuilder()
-      .setTitle(cat.title)
-      .setColor(0x5865f2)
-      .setDescription(cat.commands.join('\n'))
-      .setFooter({ text: 'Pokedex • /help to see all categories' })
-      .setTimestamp();
+// Discord only declares permissions on top-level commands. These actions also check at runtime.
+const actionPermissions = {
+  issue: { default: 'Manage Messages', mine: 'Members', status: 'Members' },
+  feedback: { analyze: 'Manage Messages' },
+  exclude: { clear: 'Manage Messages' },
+  color: { add: 'Manage Roles', remove: 'Manage Roles' },
+  recipes: { default: 'Manage Messages', list: 'Members', add: 'Members', delete: 'Members' },
+  status: { setup: 'Manage Channels', disable: 'Manage Channels' },
+  suggest: { status: 'Manage Messages', channel: 'Manage Server' },
+};
 
-    return interaction.reply({ embeds: [embed], ephemeral: true });
-  }
+// Add detail where the short command picker text leaves out who can see a result.
+const descriptions = {
+  'exclude last': 'Exclude your own recent messages. Moderators can exclude any author',
+  'exclude status': 'Check your exclusion setting. Moderators can see the whole thread',
+  'issue mine': 'See your own recent reports privately',
+  'issue close': 'Close an issue. The linked thread can see the reason',
+  'issue revive': 'Reopen a report and invite the reporter to a private thread',
+  'feedback status': 'See feedback counts. Only private staff replies include ticket details',
+  'feedback analyze': 'Analyze forum feedback. Public replies show counts and sentiment only',
+  'recipes scrape': 'Import recipe links from a public channel for review or publication',
+  'recipes grab': 'Import recipe links from this public thread',
+};
 
-  // Show overview with all categories
-  const embed = new EmbedBuilder()
-    .setTitle('Pokedex — All Commands')
-    .setColor(0x5865f2)
-    .setDescription('Use `/help <category>` for detailed command info, or just start typing `/` to see all commands.')
-    .setTimestamp();
-
-  for (const [key, cat] of Object.entries(CATEGORIES)) {
-    // Show first few commands as preview
-    const preview = cat.commands
-      .filter(line => line.startsWith('`'))
-      .slice(0, 4)
-      .map(line => line.split('—')[0].trim())
-      .join(', ');
-
-    const count = cat.commands.filter(line => line.startsWith('`')).length;
-    embed.addFields({
-      name: cat.title,
-      value: `${preview}${count > 4 ? ` + ${count - 4} more` : ''}\n> \`/help ${key}\` for details`,
-    });
-  }
-
-  embed.setFooter({ text: 'Pokedex • Type / to see all commands with autocomplete' });
-
-  await interaction.reply({ embeds: [embed], ephemeral: true });
+function permissionLabel(command, action) {
+  const overrides = actionPermissions[command.name];
+  const label = overrides?.[action] ?? overrides?.default;
+  if (label) return label;
+  const bits = new PermissionsBitField(command.default_member_permissions ?? 0n);
+  return bits.toArray().filter(flag => flag !== 'ViewChannel')
+    .map(flag => flag === 'ManageGuild' ? 'Manage Server' : flag.replace(/([a-z])([A-Z])/g, '$1 $2'))
+    .join(', ') || 'Members';
 }
 
-module.exports = { data: commandData, execute };
+function usage(command, option = command, path = command.name) {
+  const args = option.options || [];
+  const { Subcommand, SubcommandGroup } = ApplicationCommandOptionType;
+  const children = args.filter(arg => arg.type === Subcommand || arg.type === SubcommandGroup);
+  if (children.length) {
+    return children.flatMap(child => usage(command, child, `${path} ${child.name}`));
+  }
+
+  const params = args.map(arg => arg.required ? `<${arg.name}>` : `[${arg.name}]`);
+  const description = descriptions[path] ?? option.description
+    .replace(/^\(Mods\) | \((?:admin|mod only|mods only|requires Manage Messages|requires Manage Server)\)$/i, '');
+  const line = `\`/${[path, ...params].join(' ')}\` — ${description}`;
+  return [{ permission: permissionLabel(command, option.name), line }];
+}
+
+// Read the registry once, after the loader has finished importing this command.
+let registry;
+
+function categoryDetails(category) {
+  registry ??= loadCommands();
+  const lines = category.commands.flatMap(name => usage(registry.get(name).data.toJSON()));
+  const groups = Object.groupBy(lines, entry => entry.permission);
+  const sections = [];
+  if (category === categories.issues) {
+    const menus = [...registry.values()].filter(cmd => cmd.data.type === ApplicationCommandType.Message);
+    sections.push([
+      `Mention the bot or react with ${getConfig('emoji_trigger')} for a bug or ${getConfig('suggestion_emoji')} for a suggestion.`,
+      'Reports, replies and images may be stored and sent to an AI provider. Leave out credentials and private details.',
+      'In a report thread, you can exclude your own messages. Original reporters can also add their own context.',
+      `Right-click your message and open **Apps** → ${menus.map(cmd => `**${cmd.data.name}**`).join(' or ')}.`,
+    ].join('\n'));
+  }
+  for (const [permission, actions] of Object.entries(groups)) {
+    sections.push(`**${permission}**\n${actions.map(action => action.line).join('\n')}`);
+  }
+  return sections.join('\n\n');
+}
+
+async function execute(interaction) {
+  const category = categories[interaction.options.getString('category')];
+  const embed = new EmbedBuilder().setColor(0x5865f2);
+  if (category) {
+    embed.setTitle(category.name)
+      .setDescription(categoryDetails(category))
+      .setFooter({ text: '<required> · [optional] · Use /help for all categories' });
+  } else {
+    embed.setTitle('Pokedex commands')
+      .setDescription('Choose a category in `/help` for options and required permissions. Some features depend on server settings.');
+    for (const { name, commands } of Object.values(categories)) {
+      embed.addFields({ name, value: commands.map(command => `\`/${command}\``).join(' · ') });
+    }
+  }
+  return interaction.reply({ embeds: [embed], flags: MessageFlags.Ephemeral });
+}
+
+module.exports = { data, execute };

@@ -156,3 +156,25 @@ test('manual merge rejects a post already linked to the target', async t => {
   assert.equal(imported.mock.callCount(), 0);
   assert.match(replies[0], /already linked/);
 });
+
+test('reorganize distinguishes a failed scan from a verified empty result and counts only submitted reports', async t => {
+  const { interaction, replies } = setup(t, 'reorganize');
+  const guildId = interaction.guild.id;
+  const reports = Array.from({ length: 100 }, (_, i) => ({ id: String(i), guildId, summary: 'Event' }));
+  reports[1].guildId = 'other';
+  reports[1].summary = 'foreign';
+  firestore.getOpenIssues.mock.mockImplementation(async limit => reports.slice(0, limit));
+  process.env.OPENROUTER_API_KEY = 'offline';
+  t.after(() => { delete process.env.OPENROUTER_API_KEY; });
+  const fetch = t.mock.method(global, 'fetch', async () => Response.json({
+    choices: [{ message: { content: '{}' } }],
+  }));
+  await execute(interaction);
+  assert.match(replies.at(-1), /Could not verify/);
+  assert.doesNotMatch(fetch.mock.calls[0].arguments[1].body, /foreign/);
+  fetch.mock.mockImplementation(async () => Response.json({
+    choices: [{ message: { content: '{"clusters":[]}' } }],
+  }));
+  await execute(interaction);
+  assert.match(replies.at(-1).embeds[0].data.description, /Scanned \*\*59\*\*/);
+});

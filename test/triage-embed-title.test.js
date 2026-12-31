@@ -28,12 +28,12 @@ describe('buildIssueEmbed title', () => {
     assert.equal(embed.data.footer.text, 'Issue ID: doc-id');
   });
 
-  test('preserves the [Pokedex self] prefix when target is pokedex_bot', () => {
+  test('preserves the [Pokedex bot] prefix when target is pokedex_bot', () => {
     const embed = buildIssueEmbed(
       { summary: 'bot broke', number: 7, target: 'pokedex_bot' },
       'id',
     );
-    assert.equal(embed.data.title, '#7 — [Pokedex self] bot broke');
+    assert.equal(embed.data.title, '#7 — [Pokedex bot] bot broke');
   });
 
   test('renders an Additional Context field when issue.additionalContext is non-empty', () => {

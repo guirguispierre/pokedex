@@ -1,6 +1,6 @@
 # Pokedex
 
-A multipurpose Discord bot built around AI-powered issue triage, with moderation, leveling, and community features layered on top. Users report problems via `@mention`, emoji reactions, or forum posts; Pokedex classifies, deduplicates, and routes them to a triage channel so engineers see a clean, prioritized feed instead of scattered messages.
+Pokedex is a Discord bot for reporting bugs, managing a community and moderating conversations. Members can mention the bot, react to a message or post in a configured forum. Reports are saved in Firestore. When OpenRouter is configured, it can help classify reports and ask for missing details.
 
 Built with discord.js 14, Express 5, Firebase/Firestore, and [OpenRouter](https://openrouter.ai) for AI classification. CommonJS, Node.js 22.
 
@@ -11,13 +11,13 @@ Run one worker per Discord server with its own Firestore database. Read [Public 
 ### Issue triage
 - **Multi-source capture** — `@mention`, 🐛/💡 reactions, new forum threads, or the `/pokedexbug` command
 - **AI classification** — Priority (critical/high/medium/low) and category (bug/feature request/performance/security/etc.) via OpenRouter
-- **Duplicate detection** — Jaccard similarity against recent issues before creating a new one
+- **Duplicate detection** — Compares new reports with recent open issues in the same channel or forum
 - **Thread context** — Follow-up messages in tracked threads append to the originating issue
-- **Sequential queue** — Processes one report at a time, with room for 50 waiting reports
+- **Sequential queue** — Processes one mention or reaction at a time. If 50 reports are waiting, new submissions receive a retry message.
 - **Triage embeds** — Color-coded by priority, posted to a dedicated channel
 - **Scheduled digests** — Optional daily/weekly summaries grouped by priority
-- **Issue management** — `/issue` to list, view, close, reopen, assign, note, or merge; `/merge` preserves full context across merged issues
-- **Feedback triage** — Convert forum feedback posts into issues with `/feedback-triage`
+- **Issue management** — Use `/issue` to list, view, close, reopen, assign or annotate reports. Combine duplicates with `/merge`.
+- **Feedback triage** — Use `/feedback-triage` to import forum posts. `/feedback analyze` groups reports from the configured forum into themes and saves references to the source reports.
 
 ### Moderation
 - **AutoMod** — Spam (rate/duplicate/mention), raid (join velocity), and content filters (caps, invites, blocklist) with escalating timeouts
@@ -36,11 +36,11 @@ Run one worker per Discord server with its own Firestore database. Read [Public 
 - **Suggestions** — `/suggest` with status tracking (pending/approved/denied/considering/implemented)
 
 ### Content
-- **Recipes** — `/recipes` browses the community recipe collection; `autoscrape` can auto-ingest new posts from `#show-and-tell`
+- **Recipes** — `/recipes` browses the community recipe collection; `/autoscrape` can import new posts from `#show-and-tell`
 
 ### Dashboard
 - Express REST API at `/api/issues`, `/api/stats`, and `/api/recipes`
-- Only `/api/recipes` is public. It returns reviewed recipe fields and aggregate counts.
+- Only `/api/recipes` is public. It returns reviewed recipe fields and aggregate counts. The issue dashboard cards count the reports loaded on the page (100 by default).
 - Issue and stats routes require a loopback connection. Set `DASHBOARD_API_KEY` and send the `X-API-Key` header. Keyless access is for local development only.
 - Rate limited to 60 requests per minute per connecting IP. A local proxy shares that quota.
 - Static frontend in `src/dashboard/public/` (`index.html`, `recipes.html`)
@@ -113,6 +113,8 @@ npm start        # start the bot
 npm test         # run the Node.js test suite
 ```
 
+See [Testing notes](TESTING_NOTES.md) for focused tests and offline fixtures. The design notes in [docs/superpowers](docs/superpowers) are historical plans.
+
 ## Public server setup
 
 - Set `DISCORD_GUILD_ID` to the one server served by this worker. Several collections are global. Never point two servers at the same database. Keep credentials in environment variables and use synthetic data for tests.
@@ -132,16 +134,16 @@ The bundled [Firestore rules](firestore.rules) deny all direct client reads and 
 
 ## Commands
 
-Use `/help` in Discord for the live, grouped list. A summary:
+Run `/help` for current options and permissions. The message actions **Add to Pokedex context** and **Exclude from Pokedex** are also available under **Apps** on a message.
 
-| Category | Commands |
-|----------|----------|
-| Issues | `/issue`, `/merge`, `/pokedexbug`, `/feedback`, `/feedback-triage`, `/leaderboard` |
-| Moderation | `/automod`, `/ban`, `/kick`, `/mute`, `/unmute`, `/warn`, `/purge`, `/lock`, `/unlock`, `/slowmode`, `/deletethread` |
-| Community | `/level`, `/graveyard`, `/afk`, `/giveaway`, `/raffle`, `/poll`, `/reactionrole`, `/starboard`, `/suggest` |
-| Content | `/recipes` |
-| Admin | `/config`, `/autoscrape` |
-| Meta | `/help`, `/ping`, `/serverinfo`, `/changelog` |
+| Category | Slash commands |
+|---|---|
+| Issues | `/issue`, `/addcontext`, `/exclude`, `/merge`, `/pokedexbug`, `/feedback`, `/feedback-triage`, `/backfill-numbers` |
+| Moderation | `/automod`, `/ban`, `/kick`, `/mute`, `/unmute`, `/warn`, `/purge`, `/lock`, `/unlock`, `/lockall`, `/unlockall`, `/slowmode`, `/deletethread` |
+| Community | `/poll`, `/suggest`, `/color`, `/reactionrole`, `/giveaway`, `/raffle`, `/starboard`, `/welcome` |
+| Recipes | `/recipes`, `/autoscrape` |
+| Utility | `/level`, `/graveyard`, `/afk`, `/leaderboard`, `/status`, `/serverinfo`, `/ping`, `/changelog`, `/creator`, `/help` |
+| Settings | `/config`, `/xp-reindex` |
 
 ## Configuration
 
@@ -196,13 +198,13 @@ src/
     pipeline.js           Handles mentions, reactions and duplicate overrides
     issueIntake.js        Shared classification and duplicate detection
     triageActions.js      Issue and feedback button handlers
-    queue.js              Rate-limited sequential queue
+    queue.js              Bounded queue for mentions and reactions
     openrouter.js         AI classification via OpenRouter
     duplicates.js         Jaccard similarity duplicate detection
     firestore.js          Issue, config, and collection storage
     triage.js             Embed building and scheduled digests
     automod.js            Spam / raid / content moderation
-    contextEvaluator.js   Context-quality scoring for issues
+    contextEvaluator.js   Conversation context and ticket filing
     mcpApproval.js        Webhook-driven MCP approval workflow
   dashboard/
     server.js             Express REST API

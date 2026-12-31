@@ -140,3 +140,46 @@ test('a bystander cannot cancel a pending reporter evaluation or contribute scre
   assert.doesNotMatch(JSON.stringify(report), /prior post|other thread|staff notes/);
   assert.equal(updated.mock.callCount(), 1);
 });
+
+test('an undelivered identity notice does not mark disclosure or prevent filing', async t => {
+  const d = deps();
+  d.fileSend = async () => { throw new Error('Discord unavailable'); };
+  t.mock.method(console, 'error', () => {});
+  await runThreadDecision({
+    role: 'OP', issue: {}, issueId: 'issue', frustration: {}, evaluation: { shouldFile: true }, deps: d,
+  });
+  assert.equal(d.calls.disclosed, 0);
+  assert.equal(d.calls.filed, 1);
+});
+
+test('a slow evaluation delays only its own thread and newer replies replace queued evaluations', async t => {
+  const firestore = require('../src/services/firestore');
+  const context = require('../src/services/contextEvaluator');
+  const { fakeMessage, fakeChannel } = require('./helpers/mocks');
+  const { handleThreadMessage } = require('../src/triggers/thread');
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  t.mock.method(firestore, 'getIssueByThreadId', async id => ({ id, channelId: id, reporterId: 'op', summary: id }));
+  t.mock.method(firestore, 'appendThreadContext', async () => {});
+  t.mock.method(firestore, 'setIssueLastEvaluatedAt', async () => {});
+  const waiting = Promise.withResolvers();
+  const evaluate = t.mock.method(context, 'evaluateContext', async () => ({ responseMode: 'ignore' }));
+  evaluate.mock.mockImplementationOnce(() => waiting.promise);
+  async function send(threadId, id) {
+    const message = fakeMessage({ authorId: 'op', id, content: id });
+    message.channel = fakeChannel({ id: threadId, messages: [message] });
+    message.channel.isThread = () => true;
+    await handleThreadMessage(message);
+    t.mock.timers.tick(5000);
+    await nextTick();
+  }
+  await send('one', 'first');
+  await send('one', 'second');
+  await send('two', 'independent');
+  await send('one', 'latest');
+  const evaluated = () => evaluate.mock.calls.map(call => call.arguments[1][0].id);
+  assert.deepEqual(evaluated(), ['first', 'independent']);
+  waiting.resolve({ responseMode: 'ignore' });
+  await nextTick();
+  assert.deepEqual(evaluated(), ['first', 'independent', 'latest']);
+  assert.equal(firestore.appendThreadContext.mock.callCount(), 4);
+});

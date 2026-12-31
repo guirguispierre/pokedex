@@ -231,6 +231,10 @@ test('automatic scraping preserves ownership and forum tags, posting one approva
   assert.deepEqual(record.tags, ['featured', 'travel']);
   assert.equal(approval.send.mock.callCount(), 1);
   assert.equal(thread.send.mock.callCount(), 1);
+  const notice = thread.send.mock.calls[0].arguments[0].embeds[0].data;
+  assert.match(notice.description, /Saved for review: \*\*1/);
+  assert.match(notice.description, /Duplicate links: \*\*1/);
+  assert.equal(notice.footer, undefined);
 });
 
 test('retag preview reports source-only changes without committing', async t => {
@@ -243,7 +247,7 @@ test('retag preview reports source-only changes without committing', async t => 
     ...interaction({ moderator: true }),
     options: { getSubcommand: () => 'retag', getBoolean: () => true },
   });
-  assert.match(result.content, /1 of 1 recipes would change/);
+  assert.match(result.content, /1 of 1 recipe would change/);
   assert.match(result.content, /→ Poke/);
 });
 
@@ -300,4 +304,125 @@ test('private threads cannot be imported or reposted to the starboard', async t 
     assert.equal(fetch.mock.callCount(), 0);
   }
   assert.equal(load.mock.callCount(), 0);
+});
+
+test('a valid empty model tag list overrides keyword suggestions', async t => {
+  withApiKey(t, 'test-key');
+  const request = t.mock.method(global, 'fetch', async () => Response.json({
+    choices: [{ message: { content: '{"tags":[]}' } }],
+  }));
+  assert.deepEqual(await generateRecipeTags({ title: 'Travel' }), []);
+  const prompt = JSON.parse(request.mock.calls[0].arguments[1].body).messages[0].content;
+  assert.match(prompt, /"tags":\s*\[\]/);
+  assert.doesNotMatch(prompt, /tag1|Return 0/);
+});
+
+test('an import continues after a failed save and distinguishes missed review alerts from duplicates', async t => {
+  withApiKey(t, '');
+  t.mock.method(console, 'error', () => {});
+  const approval = fakeStaffChannel({ name: 'recipe-approval', send: async () => { throw new Error('offline'); } });
+  const channel = {
+    ...fakeChannel({ messages: [fakeMessage({ content: 'https://poke.com/r/A https://poke.com/r/B https://poke.com/r/C' })] }),
+    ...publicChannel(ChannelType.GuildText),
+  };
+  t.mock.method(firestore, 'getAllRecipes', async () => [{ url: 'https://poke.com/r/B' }]);
+  t.mock.method(firestore, 'saveRecipe', async recipe => {
+    if (recipe.referCode === 'A') throw new Error('failed');
+    return { id: 'C', updated: false };
+  });
+  const result = await recipes.execute({
+    ...interaction({ moderator: true }), guild: fakeStaffGuild({ channels: [approval] }),
+    options: { getSubcommand: () => 'scrape', getChannel: () => channel, getBoolean: () => false, getInteger: () => 20 },
+  });
+  const embed = result.embeds[0].data;
+  const fields = Object.fromEntries(embed.fields.map(field => [field.name, field.value]));
+  assert.equal(fields['Links Found'], '3');
+  assert.equal(fields['Pending Review'], '1');
+  assert.equal(fields.Duplicates, '1');
+  assert.equal(fields['Failed Imports'], '1');
+  assert.match(fields['Missed review alerts'], /1 saved.*\/recipes pending/);
+});
+
+test('a saved submission reports a failed staff notification without requesting resubmission', async t => {
+  t.mock.method(console, 'error', () => {});
+  const approval = fakeStaffChannel({ name: 'recipe-approval', send: async () => { throw new Error('offline'); } });
+  t.mock.method(firestore, 'getRecipeByUrl', async () => null);
+  t.mock.method(firestore, 'saveRecipe', async () => ({ id: 'new' }));
+  const result = await recipes.execute({
+    ...interaction(), guild: fakeStaffGuild({ channels: [approval] }),
+    options: { getSubcommand: () => 'add', getString: key => key === 'url' ? 'https://poke.com/r/demo' : null },
+  });
+  assert.match(result.embeds[0].data.description, /Saved for review, .*notify staff/);
+});
+
+test('a duplicate-only thread grab reports zero approvals without a publication claim', async t => {
+  const url = 'https://poke.com/r/duplicate';
+  t.mock.method(firestore, 'getAllRecipes', async () => [{ url }]);
+  const result = await recipes.execute({
+    ...interaction({ moderator: true }),
+    options: { getSubcommand: () => 'grab', getBoolean: () => true },
+    channel: {
+      ...fakeChannel(), ...publicChannel(ChannelType.PublicThread), isThread: () => true,
+      fetchStarterMessage: async () => fakeMessage({ content: url }),
+    },
+  });
+  const embed = result.embeds[0].data;
+  assert.doesNotMatch(embed.title, /Published/);
+  assert.equal(embed.fields.find(f => f.name === 'Auto-Approved').value, '0');
+  assert.equal(embed.fields.find(f => f.name === 'Duplicates').value, '1');
+});
+
+test('bulk approval reports unsuccessful writes and the actual query cap', async t => {
+  t.mock.method(console, 'error', () => {});
+  const pending = t.mock.method(firestore, 'getPendingRecipes', async () => [{ id: 'a' }, { id: 'b' }]);
+  t.mock.method(firestore, 'updateRecipeStatus', async id => {
+    if (id === 'a') throw new Error('failed');
+  });
+  const result = await recipes.execute({
+    ...interaction({ moderator: true }), options: { getSubcommand: () => 'approve-all' },
+  });
+  const embed = result.embeds[0].data;
+  assert.equal(pending.mock.calls[0].arguments[0], 200);
+  assert.equal(embed.fields.find(f => f.name === 'Approved').value, '1');
+  assert.equal(embed.fields.find(f => f.name === 'Failed').value, '1');
+  assert.doesNotMatch(embed.title + embed.description, /All Recipes Approved|live on/i);
+});
+
+test('recipe listing counts only displayed results', async t => {
+  t.mock.method(firestore, 'getApprovedRecipes', async () =>
+    Array.from({ length: 25 }, (_, i) => ({ url: `https://poke.com/r/${i}`, status: 'approved' })));
+  const result = await recipes.execute({ ...interaction(), options: { getSubcommand: () => 'list' } });
+  const embed = result.embeds[0].data;
+  assert.equal(embed.description.split('\n').length, 20);
+  assert.match(embed.footer.text, /Showing 20 approved/);
+});
+
+test('autoscrape keeps the existing approval policy when omitted, and reports configuration errors', async t => {
+  const config = require('../src/config/config');
+  const command = require('../src/commands/autoscrape');
+  const save = t.mock.method(config, 'setConfigOverride', async () => {});
+  t.mock.method(config, 'getConfig', () => true);
+  const request = {
+    ...interaction({ moderator: true }),
+    options: { getSubcommand: () => 'recipes', getBoolean: key => key === 'enabled' ? true : null },
+  };
+  const result = await command.execute(request);
+  assert.match(result.embeds[0].data.fields.find(f => f.name === 'Auto-Approve').value, /Yes/);
+  assert.equal(save.mock.callCount(), 1);
+  save.mock.mockImplementation(async () => { throw new Error('failed'); });
+  assert.match((await command.execute(request)).content, /Could not save/);
+});
+
+test('retag preview does not invite a write when no changes were found', async t => {
+  withApiKey(t, 'test-key');
+  t.mock.method(global, 'fetch', async () => Response.json({ choices: [{ message: { content: '{"tags":[]}' } }] }));
+  t.mock.method(firestore, 'getAllRecipesUncapped', async () => [
+    { id: 'abc', url: 'https://poke.com/r/ABC', source: 'Poke', tags: [] },
+  ]);
+  const result = await recipes.execute({
+    ...interaction({ moderator: true }),
+    options: { getSubcommand: () => 'retag', getBoolean: () => true },
+  });
+  assert.match(result.content, /No tag or source changes/);
+  assert.doesNotMatch(result.content, /preview:false/);
 });

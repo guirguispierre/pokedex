@@ -28,24 +28,12 @@ async function waitForRequestSlot() {
 
 const CANONICAL_TAG_SET = new Set(CANONICAL_TAGS);
 
-const SYSTEM_PROMPT = `You are Pokedex, a recipe classifier for the poke.com community Discord.
-
-poke.com is an AI assistant that lives inside messaging apps. "Recipes" are pre-built workflow templates — for example: a Tax Oracle, a Google Flight search via MCP, a calendar integration, a research assistant, a Tripit monitor.
-
-Your job: read a recipe and assign 3–6 tags from this fixed vocabulary:
+const SYSTEM_PROMPT = `Classify a poke.com recipe, a reusable workflow, using the supplied title and description.
+Return a JSON object with a tags array containing up to ${MAX_TAGS} distinct tags from this list.
 
 ${CANONICAL_TAGS.join(', ')}
 
-Rules:
-- Pick ONLY tags from the list above. Do not invent new tags.
-- Pick tags that accurately describe the recipe. If you cannot confidently assign a tag, don't include it.
-- Prefer specificity: if a recipe is clearly a Google Calendar integration for travel, include "travel", "google-calendar", and "integration".
-- Return 3–6 tags. Never return more than 6. Return 0 if the recipe is truly untaggable.
-
-Return ONLY valid JSON:
-{
-  "tags": ["tag1", "tag2", "tag3"]
-}`;
+Include only tags supported by the recipe. If none fit, return {"tags":[]}.`;
 
 function fallbackTags(title, description) {
   const text = [title, description].filter(Boolean).join(' ');
@@ -73,6 +61,7 @@ async function generateRecipeTags({ title, description, source }, {
     const parsed = parseJsonContent(content);
     if (!Array.isArray(parsed?.tags)) throw new Error('Missing tags array');
 
+    if (parsed.tags.length === 0) return [];
     const tags = new Set();
     for (const value of parsed.tags) {
       if (typeof value !== 'string') continue;

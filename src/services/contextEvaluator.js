@@ -20,19 +20,18 @@ async function processEvaluation(guild, issue, issueId, evaluation) {
     }
   }
 
-  const completed = evaluation.complete && !issue.contextComplete;
-  if (completed) {
-    const fields = { contextComplete: true, contextCompletedAt: new Date().toISOString() };
+  const fields = {};
+  if (evaluation.complete && !issue.contextComplete) {
+    fields.contextComplete = true;
+    fields.contextCompletedAt = new Date().toISOString();
+  }
+  if (evaluation.triageUpdate) fields.contextUpdate = evaluation.triageUpdate.slice(0, 1024);
+  if (Object.keys(fields).length) {
     await firestore.updateIssueFields(issueId, fields);
     Object.assign(updated, fields);
   }
-
-  // Apply badge, classification and context text in a single edit.
-  if (completed || evaluation.triageUpdate || evaluation.reclassify) {
-    const field = evaluation.triageUpdate
-      ? { name: '💬 Context Update', value: evaluation.triageUpdate.slice(0, 1024) }
-      : null;
-    await updateContextBadge(guild, updated, issueId, { field });
+  if (Object.keys(fields).length || evaluation.reclassify) {
+    await updateContextBadge(guild, updated, issueId);
   }
   return updated;
 }
@@ -96,7 +95,7 @@ async function processConversationResponse(message, issue, issueId, evaluation, 
       return;
     }
     try {
-      await message.channel.send({ content: 'Marked as resolved — reply if it comes back.' });
+      await message.channel.send({ content: 'Marked as resolved.' });
     } catch {}
     await updateContextBadge(message.guild, { ...issue, status: 'resolved' }, issueId);
     return;
@@ -158,106 +157,63 @@ async function maybeMoveTriageEmbedAcrossChannels(guild, oldIssue, newClassifica
   return { target: newTarget, triageMessageId: moved, triageChannelId: newChannel.id };
 }
 
-/**
- * Pure planning function: given an issue and an evaluation, compute what child
- * issues need to be created and what receipt text to show.  The caller
- * (`fileIssue`) is responsible for allocating real issue numbers for children;
- * this function uses sequential placeholder arithmetic (primary+1, primary+2, …)
- * so the receipt can be unit-tested without I/O.
- *
- * @param {Object} opts
- * @param {Object} opts.issue       - issue document (must have .number, .summary)
- * @param {Object} opts.evaluation  - evaluator output (contextFields, distinctBugs)
- * @returns {{ children: Object[], numbers: number[], receipt: string, fields: Object }}
- */
+function bugContext(bug, fallback) {
+  const fields = {};
+  for (const key of ['expected', 'actual', 'feature', 'frequency']) {
+    const value = bug?.[key] ?? fallback?.[key];
+    fields[key] = typeof value === 'string' && value.trim() ? value.trim() : null;
+  }
+  return fields;
+}
+
+// The original issue keeps the first bug. Child documents must not take over
+// the parent's thread or copy its message, private notes or triage message IDs.
 function buildFilePlan({ issue, evaluation }) {
   const bugs = Array.isArray(evaluation.distinctBugs) ? evaluation.distinctBugs : [];
-  const primaryNumber = issue.number;
-
-  // All bugs beyond the first become child issues (split from the primary).
-  const children = bugs.slice(1).map(b => ({
-    summary: b.summary,
-    text: b.summary,
+  const children = bugs.slice(1).map(bug => ({
+    summary: bug.summary,
+    text: bug.summary,
+    guildId: issue.guildId ?? null,
     reporterId: issue.reporterId ?? null,
     reporterName: issue.reporterName ?? null,
+    priority: issue.priority || 'unclassified',
+    category: issue.category || 'other',
     target: issue.target || 'poke_product',
     splitFromIssueId: issue.id,
     contextComplete: true,
-    contextFields: {
-      expected: b.expected || null,
-      actual: b.actual || null,
-      feature: b.feature || null,
-      frequency: b.frequency || null,
-    },
+    contextFields: bugContext(bug),
   }));
 
-  // Placeholder numbers for receipt rendering (real numbers allocated in fileIssue).
-  const numbers = Number.isFinite(primaryNumber)
-    ? Array.from({ length: children.length + 1 }, (_, i) => primaryNumber + i)
-    : [];
-
-  const cf = evaluation.contextFields || {};
+  const contextFields = bugContext(evaluation.contextFields, bugs[0]);
   const fields = {
-    summary: issue.summary || (bugs[0] && bugs[0].summary),
-    expected: cf.expected,
-    actual: cf.actual,
-    scope: [cf.frequency, cf.feature].filter(Boolean).join(' / '),
+    summary: issue.summary || bugs[0]?.summary,
+    expected: contextFields.expected,
+    actual: contextFields.actual,
+    scope: [contextFields.frequency, contextFields.feature].filter(Boolean).join(' / '),
   };
-
-  return {
-    children,
-    numbers,
-    receipt: buildReceipt(numbers, fields),
-    fields,
-  };
+  return { children, contextFields, fields };
 }
 
-/**
- * Side-effectful: file an issue (idempotent), create child issues for any
- * extra distinct bugs, post a receipt in the thread, and refresh the triage embed.
- *
- * @param {Object} guild
- * @param {Object} issue       - full issue document
- * @param {string} issueId
- * @param {Object} evaluation  - evaluator output
- * @param {Object} deps        - injectable dependencies for testing
- * @param {Object} [deps.firestore]   - firestore service override
- * @param {Object} [deps.thread]      - Discord thread channel (with .send())
- */
 async function fileIssue(guild, issue, issueId, evaluation, deps = {}) {
-  const fs = deps.firestore || firestore;
-
-  // Idempotency guard.
   if (issue.filedAt) return { ok: true, skipped: true };
 
-  const plan = buildFilePlan({ issue, evaluation });
+  const fs = deps.firestore || firestore;
+  const { children, contextFields, fields } = buildFilePlan({
+    issue: { ...issue, id: issueId, guildId: issue.guildId || guild.id }, evaluation,
+  });
+  const patch = { contextComplete: true, contextFields, filedAt: new Date().toISOString() };
+  const saved = await fs.commitIssueFiling(issueId, patch, children);
+  if (!saved) return { ok: true, skipped: true };
 
-  // Allocate real issue numbers for child issues.
-  const realNumbers = [issue.number];
-  for (const child of plan.children) {
-    const childId = await fs.saveIssue(child);
-    const childDoc = await fs.getIssueById(childId);
-    if (!Number.isFinite(childDoc?.number)) {
-      console.warn(`fileIssue: child issue ${childId} created but its number could not be read back; it will be missing from the receipt`);
-    }
-    realNumbers.push(childDoc?.number);
-    // Post a triage embed for the child so split tickets are visible to triage.
+  for (const child of saved.children) {
     try {
-      const childForEmbed = childDoc || child;
-      await postIssueEmbed(guild, childForEmbed, childId);
+      await postIssueEmbed(guild, child, child.id);
     } catch (err) {
-      console.error(`fileIssue: failed to post triage embed for child ${childId}:`, err.message);
+      console.error(`Could not post split issue ${child.id} to triage:`, err.message);
     }
   }
 
-  // Persist the filing before telling the reporter that it succeeded.
-  await fs.updateIssueFields(issueId, {
-    contextComplete: true,
-    contextFields: evaluation.contextFields || {},
-    filedAt: new Date().toISOString(),
-  });
-
-  const receipt = buildReceipt(realNumbers.filter(Number.isFinite), plan.fields);
+  const receipt = buildReceipt([saved.number, ...saved.children.map(child => child.number)], fields);
   if (deps.thread?.send) {
     try {
       await deps.thread.send({ content: receipt });
@@ -266,7 +222,7 @@ async function fileIssue(guild, issue, issueId, evaluation, deps = {}) {
     }
   }
 
-  await updateContextBadge(guild, { ...issue, contextComplete: true }, issueId);
+  await updateContextBadge(guild, { ...issue, ...patch, number: saved.number }, issueId);
   return { ok: true, receipt };
 }
 

@@ -73,6 +73,9 @@ async function mergeIssues(db, { targetId, sourceIds, user, guildId, reason, aut
     const threadIds = sources.map(s => s.threadId).filter(Boolean);
     // Each issue has one active thread. Keep the other IDs in the merge history.
     if (threadIds.length && (automatic || !target.threadId)) patch.threadId = threadIds.at(-1);
+    if (patch.threadId && target.source === 'recovered' && target.threadId && !target.originalThreadId) {
+      patch.originalThreadId = target.threadId;
+    }
     const audit = { mergedAt, mergedBy: user.username, mergedByUserId: user.id, reason, previousThreadId: target.threadId || null };
     const records = automatic
       ? sources.map(s => ({ ...audit, sourceIssueId: s.id, sourceSummary: (s.summary || '').slice(0, 100), sourceThreadId: s.threadId || null }))

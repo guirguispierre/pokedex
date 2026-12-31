@@ -1,7 +1,6 @@
-const { EmbedBuilder } = require('discord.js');
 const firestore = require('../services/firestore');
 const { enqueue } = require('../services/queue');
-const { processIssue } = require('../services/pipeline');
+const { processIssue, replyWithHelp } = require('../services/pipeline');
 
 // Only a direct @bot user-ping should trigger issue creation.
 // discord.js counts @everyone/@here, role pings, AND the replied-to user as a match by
@@ -51,30 +50,7 @@ function checkMentionRateLimit(userId) {
 async function handleMention(message) {
   const text = message.content.replace(/<@!?\d+>/g, '').trim();
 
-  if (!text) {
-    const embed = new EmbedBuilder()
-      .setTitle('Hey! I\'m Pokedex')
-      .setColor(0x5865f2)
-      .setDescription('I help identify and organize bugs for the engineering team. Here\'s how to use me:')
-      .addFields(
-        {
-          name: 'Report an Issue',
-          value: '**@mention me** with a description of the problem\nExample: `@Pokedex my gmail won\'t sync`',
-        },
-        {
-          name: 'Flag a Message',
-          value: 'React with 🐛 on any message to report it as an issue\nReact with 💡 to submit it as a suggestion',
-        },
-        {
-          name: 'Commands',
-          value: '`/help` — Full list of commands and settings\n`/config list` — View bot settings',
-        },
-      )
-      .setFooter({ text: 'Identifying bugs so engineers don\'t have to hunt for them' });
-
-    await message.reply({ embeds: [embed] });
-    return;
-  }
+  if (!text) return replyWithHelp(message);
 
   if (!firestore.isEnabled()) {
     return message.reply('Issue reporting is unavailable because Firebase is not configured.');
@@ -87,7 +63,7 @@ async function handleMention(message) {
   }
 
   const parent = await extractParentContext(message);
-  enqueue(() => processIssue(message, text, {
+  return enqueue(message, () => processIssue(message, text, {
     parentMessage: parent ? { ...parent, replierUsername: message.author.username } : null,
     trigger: 'mention',
   }));

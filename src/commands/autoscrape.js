@@ -1,5 +1,5 @@
 const { SlashCommandBuilder, PermissionFlagsBits, EmbedBuilder } = require('discord.js');
-const { getConfig, setConfigOverride } = require('../config/config');
+const config = require('../config/config');
 
 const commandData = new SlashCommandBuilder()
   .setName('autoscrape')
@@ -14,7 +14,7 @@ const commandData = new SlashCommandBuilder()
           .setRequired(true))
       .addBooleanOption(opt =>
         opt.setName('auto_approve')
-          .setDescription('Skip approval workflow — publish directly (default: false)')
+          .setDescription('Approve new recipes automatically. Omit to keep the current setting.')
           .setRequired(false)));
 
 async function execute(interaction) {
@@ -27,24 +27,26 @@ async function executeRecipes(interaction) {
   const enabled = interaction.options.getBoolean('enabled');
   const autoApprove = interaction.options.getBoolean('auto_approve');
 
-  await setConfigOverride('autoscrape_recipes_enabled', enabled, interaction.user.id);
-
-  if (autoApprove !== null) {
-    await setConfigOverride('autoscrape_recipes_auto_approve', autoApprove, interaction.user.id);
+  try {
+    // Apply the review policy before enabling imports.
+    if (autoApprove !== null) {
+      await config.setConfigOverride('autoscrape_recipes_auto_approve', autoApprove, interaction.user.id);
+    }
+    await config.setConfigOverride('autoscrape_recipes_enabled', enabled, interaction.user.id);
+  } catch {
+    return interaction.reply({
+      content: 'Could not save all settings. Check `/config get` for `autoscrape_recipes_enabled` and `autoscrape_recipes_auto_approve`.',
+      ephemeral: true,
+    });
   }
 
-  const currentAutoApprove = autoApprove !== null
-    ? autoApprove
-    : (getConfig('autoscrape_recipes_auto_approve') || false);
-
+  const currentAutoApprove = config.getConfig('autoscrape_recipes_auto_approve');
   const embed = new EmbedBuilder()
-    .setTitle('Auto-Scrape Recipes')
+    .setTitle('Automatic recipe imports')
     .setColor(enabled ? 0x2ecc71 : 0xf43f5e)
-    .setDescription(
-      enabled
-        ? 'Auto-scrape is now **enabled**. New #show-and-tell posts will be automatically checked for recipe links.'
-        : 'Auto-scrape is now **disabled**.'
-    )
+    .setDescription(enabled
+      ? 'The bot checks the first message of each new public #show-and-tell forum post for supported recipe links.'
+      : 'The bot will skip new #show-and-tell posts.')
     .addFields(
       { name: 'Enabled', value: enabled ? 'Yes' : 'No', inline: true },
       { name: 'Auto-Approve', value: currentAutoApprove ? 'Yes (skip approval)' : 'No (requires approval)', inline: true },

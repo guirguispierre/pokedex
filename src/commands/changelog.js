@@ -1,6 +1,15 @@
-const { SlashCommandBuilder, EmbedBuilder, ActionRowBuilder, ButtonBuilder, ButtonStyle } = require('discord.js');
+const { SlashCommandBuilder, EmbedBuilder, ActionRowBuilder, ButtonBuilder, ButtonStyle, MessageFlags } = require('discord.js');
+const { version: BOT_VERSION } = require('../../package.json');
 
 const CHANGELOG = [
+  {
+    version: '2.14.2',
+    date: '2026-06-21',
+    headline: 'Dependency updates',
+    sections: {
+      internal: ['Updated form-data, protobufjs and undici through npm overrides.'],
+    },
+  },
   {
     version: '2.14.1',
     date: '2026-06-21',
@@ -496,89 +505,43 @@ const CHANGELOG = [
 
 const TOTAL_PAGES = CHANGELOG.length;
 
-const MONTH_NAMES = [
-  'January', 'February', 'March', 'April', 'May', 'June',
-  'July', 'August', 'September', 'October', 'November', 'December',
-];
-
+const releaseDate = new Intl.DateTimeFormat('en-GB', { dateStyle: 'long', timeZone: 'UTC' });
+const labels = { new: '✨ New', changed: '🔧 Changed', fixed: '🐛 Fixed', internal: '🛠️ Internal' };
 const FIELD_LIMIT = 1024;
 
-/**
- * Truncate a string to at most `limit` characters. If truncation occurs,
- * the last line is replaced with a single `…` character so the result is
- * clearly incomplete but still well-formed.
- */
-function truncateField(text, limit = FIELD_LIMIT) {
-  if (text.length <= limit) return text;
-  // Walk backwards through lines, dropping them until we fit.
-  const lines = text.split('\n');
-  while (lines.length > 0 && lines.join('\n').length + 1 > limit) {
-    lines.pop();
+// Keep complete bullets together when a release needs multiple Discord fields.
+function splitSection(label, items) {
+  const fields = [];
+  let name = label;
+  let text = items.map(item => `• ${item}`).join('\n');
+  while (text.length > FIELD_LIMIT) {
+    const boundary = text.lastIndexOf('\n', FIELD_LIMIT - 2);
+    const end = boundary > 0 ? boundary : FIELD_LIMIT - 2;
+    fields.push({ name, value: `${text.slice(0, end)}\n…` });
+    text = text.slice(end).trimStart();
+    name = `${label} (continued)`;
   }
-  // Replace the last kept line with an ellipsis indicator.
-  if (lines.length > 0) {
-    lines[lines.length - 1] = '…';
-  } else {
-    return '…';
-  }
-  const result = lines.join('\n');
-  // Safety guard — should never happen, but ensure we never exceed the limit.
-  return result.length <= limit ? result : '…';
+  fields.push({ name, value: text });
+  return fields;
 }
 
-/**
- * Pure helper that normalises a CHANGELOG entry into the shape the embed
- * builder expects.
- *
- * @param {object} entry  A CHANGELOG entry (new sections shape or legacy changes array).
- * @returns {{ version: string, dateStr: string, headline: string|null, sectionFields: Array<{name: string, value: string}> }}
- */
 function normalizeEntry(entry) {
-  // Parse dateStr
-  let dateStr = entry.date || '';
-  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(entry.date || '');
-  if (match) {
-    const year = parseInt(match[1], 10);
-    const month = parseInt(match[2], 10); // 1-based
-    const monthName = MONTH_NAMES[month - 1] || '';
-    if (monthName) {
-      dateStr = `${monthName} ${year}`;
-    }
-  }
-
-  const headline = entry.headline || null;
-
+  const date = new Date(entry.date);
+  const dateStr = Number.isFinite(date.getTime()) ? releaseDate.format(date) : entry.date || '';
   const sectionFields = [];
-
-  const s = entry.sections;
-  if (s && typeof s === 'object') {
-    const sectionDefs = [
-      { key: 'new', label: '✨ New' },
-      { key: 'changed', label: '🔧 Changed' },
-      { key: 'fixed', label: '🐛 Fixed' },
-      { key: 'internal', label: '🛠️ Internal' },
-    ];
-    for (const { key, label } of sectionDefs) {
-      const items = s[key];
-      if (Array.isArray(items) && items.length > 0) {
-        const raw = items.map(c => `• ${c}`).join('\n');
-        sectionFields.push({ name: label, value: truncateField(raw) });
-      }
-    }
+  for (const [key, label] of Object.entries(labels)) {
+    const items = entry.sections?.[key];
+    if (Array.isArray(items) && items.length) sectionFields.push(...splitSection(label, items));
   }
-
-  // Fall back to legacy `changes` array when no sections were emitted
-  if (sectionFields.length === 0 && Array.isArray(entry.changes) && entry.changes.length > 0) {
-    const raw = entry.changes.map(c => `• ${c}`).join('\n');
-    sectionFields.push({ name: '📝 What changed', value: truncateField(raw) });
+  if (!sectionFields.length && Array.isArray(entry.changes) && entry.changes.length) {
+    sectionFields.push(...splitSection('📝 What changed', entry.changes));
   }
-
-  return { version: entry.version, dateStr, headline, sectionFields };
+  return { version: entry.version, dateStr, headline: entry.headline || null, sectionFields };
 }
 
 const commandData = new SlashCommandBuilder()
   .setName('changelog')
-  .setDescription('See what\'s new in Pokedex')
+  .setDescription('Browse Pokedex release notes')
   .addBooleanOption(option =>
     option.setName('public')
       .setDescription('Show the changelog to everyone in the channel (default: only you)')
@@ -592,27 +555,15 @@ function buildChangelogPage(page) {
   const { version, dateStr, headline, sectionFields } = normalizeEntry(entry);
 
   const embed = new EmbedBuilder()
-    .setTitle(`v${version} · ${dateStr}`)
+    .setTitle(`Release notes · v${version} · ${dateStr}`)
     .setColor(0x5865f2);
 
   if (headline) {
     embed.setDescription(`**${headline}**`);
   }
 
-  // Legacy entries may produce multi-chunk fields when bullets overflow 1024
-  // chars. We handle that here by splitting only legacy (📝 What changed)
-  // fields at bullet boundaries, mirroring the old behaviour.
-  for (const field of sectionFields) {
-    if (field.value.length <= FIELD_LIMIT) {
-      embed.addFields({ name: field.name, value: field.value });
-    } else {
-      // Shouldn't normally reach here since normalizeEntry truncates, but
-      // guard anyway.
-      embed.addFields({ name: field.name, value: field.value.slice(0, FIELD_LIMIT) });
-    }
-  }
-
-  embed.setFooter({ text: `Page ${page + 1} of ${TOTAL_PAGES} • Pokedex v${CHANGELOG[0].version}` });
+  embed.addFields(sectionFields);
+  embed.setFooter({ text: `Page ${page + 1} of ${TOTAL_PAGES} • Running Pokedex v${BOT_VERSION}` });
   return embed;
 }
 
@@ -651,7 +602,7 @@ async function execute(interaction) {
   const page = 0;
   const embed = buildChangelogPage(page);
   const buttons = buildPageButtons(page);
-  await interaction.reply({ embeds: [embed], components: [buttons], ephemeral: !isPublic });
+  await interaction.reply({ embeds: [embed], components: [buttons], flags: isPublic ? 0 : MessageFlags.Ephemeral });
 }
 
 async function handleChangelogButton(interaction) {

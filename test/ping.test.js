@@ -1,6 +1,7 @@
 const { test, describe } = require('node:test');
 const assert = require('node:assert/strict');
 const pingCommand = require('../src/commands/ping');
+const { version } = require('../package.json');
 
 function makeFn(impl = () => Promise.resolve()) {
   const fn = (...args) => {
@@ -25,6 +26,18 @@ function makeInteraction(overrides = {}) {
 }
 
 describe('/ping command', () => {
+  test('shows the client uptime, running version and a missing WebSocket sample', async () => {
+    const interaction = makeInteraction();
+    interaction.client.uptime = 90061000;
+    interaction.client.ws.ping = -1;
+    await pingCommand.execute(interaction);
+    const fields = interaction.editReply.calls[0][0].embeds[0].toJSON().fields;
+    const value = label => fields.find(field => field.name.includes(label)).value;
+    assert.equal(value('Version'), `v${version}`);
+    assert.equal(value('Uptime'), '1d 1h 1m 1s');
+    assert.equal(value('WebSocket'), 'Unavailable');
+  });
+
   test('calls deferReply WITHOUT the deprecated `fetchReply` option', async () => {
     const interaction = makeInteraction();
 

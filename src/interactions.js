@@ -67,7 +67,7 @@ async function handleButton(interaction, commands) {
   if (!firestore.isEnabled()) {
     return safeInteractionReply(interaction, 'This button is unavailable because Firebase is not configured.');
   }
-  if ((customId.startsWith('triage_gather_') || customId.startsWith('dupe_new_')) && !hasOpenRouterConfig()) {
+  if (customId.startsWith('triage_gather_') && !hasOpenRouterConfig()) {
     return safeInteractionReply(interaction, 'This button is unavailable because OpenRouter is not configured.');
   }
   if (customId.startsWith('status_incidents_')) return commands.get('status').handleIncidentButton(interaction);
