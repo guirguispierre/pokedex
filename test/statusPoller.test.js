@@ -17,18 +17,8 @@ function fn(impl = () => {}) {
   return mock;
 }
 
-function makeFakeClient({ fetchChannel, fetchRole } = {}) {
-  return {
-    channels: {
-      fetch: fetchChannel ?? fn(),
-    },
-    guilds: {
-      fetch: fn(async (id) => ({
-        id,
-        roles: { fetch: fetchRole ?? fn() },
-      })),
-    },
-  };
+function makeGuild({ fetchChannel }) {
+  return { id: 'g1', channels: { fetch: fetchChannel } };
 }
 
 function makeFakeChannel(overrides = {}) {
@@ -78,13 +68,6 @@ function makeFakeStore(initial = {}) {
     async save(id, patch) {
       docs.set(id, { ...(docs.get(id) ?? {}), ...patch });
     },
-    async listEnabled() {
-      const out = [];
-      for (const [id, data] of docs.entries()) {
-        if (data.enabled) out.push({ id, ...data });
-      }
-      return out;
-    },
     async disable(id) {
       docs.set(id, { ...(docs.get(id) ?? {}), enabled: false });
     },
@@ -95,15 +78,25 @@ function makeFakeStore(initial = {}) {
 }
 
 describe('statusPoller.runTick', () => {
+  test('ignores status records for other servers before fetching any data', async () => {
+    const guild = makeGuild({ fetchChannel: fn() });
+    const store = makeFakeStore({ g2: { enabled: true, channelId: 'other' } });
+    const fetcher = { fetchSummary: fn() };
+    const poller = createPoller({ guild, fetcher, store, config: { getConfig: fn() } });
+    assert.equal(await poller.runTick(), null);
+    assert.equal(fetcher.fetchSummary.calls.length, 0);
+    assert.equal(guild.channels.fetch.calls.length, 0);
+  });
+
   test('creates and pins a summary message on first tick with no prior state', async () => {
     const channel = makeFakeChannel();
-    const client = makeFakeClient({ fetchChannel: fn(async () => channel) });
+    const guild = makeGuild({ fetchChannel: fn(async () => channel) });
     const store = makeFakeStore({
       g1: { enabled: true, channelId: 'ch1', pinnedMessageId: null },
     });
     const fetcher = { fetchSummary: fn(async () => fixture('all-operational.json')) };
     const poller = createPoller({
-      client, fetcher, store,
+      guild, fetcher, store,
       config: { getConfig: () => 'https://status.poke.com' },
       logger: { warn: fn(), error: fn(), info: fn() },
     });
@@ -119,7 +112,7 @@ describe('statusPoller.runTick', () => {
   test('edits the pinned message on subsequent tick and posts transition alerts', async () => {
     const channel = makeFakeChannel();
     channel.messages.fetch = fn(async () => ({ id: 'msg-existing', edit: fn(async () => {}) }));
-    const client = makeFakeClient({ fetchChannel: fn(async () => channel) });
+    const guild = makeGuild({ fetchChannel: fn(async () => channel) });
 
     const store = makeFakeStore({
       g1: {
@@ -131,7 +124,7 @@ describe('statusPoller.runTick', () => {
     });
     const fetcher = { fetchSummary: fn(async () => fixture('partial-outage.json')) };
     const poller = createPoller({
-      client, fetcher, store,
+      guild, fetcher, store,
       config: { getConfig: () => 'https://status.poke.com' },
       logger: { warn: fn(), error: fn(), info: fn() },
     });
@@ -144,7 +137,7 @@ describe('statusPoller.runTick', () => {
 
   test('posts an incident alert with role ping when alertRoleId is set', async () => {
     const channel = makeFakeChannel();
-    const client = makeFakeClient({ fetchChannel: fn(async () => channel) });
+    const guild = makeGuild({ fetchChannel: fn(async () => channel) });
     const store = makeFakeStore({
       g1: {
         enabled: true, channelId: 'ch1', pinnedMessageId: 'msg-existing',
@@ -156,7 +149,7 @@ describe('statusPoller.runTick', () => {
 
     const fetcher = { fetchSummary: fn(async () => fixture('active-incident.json')) };
     const poller = createPoller({
-      client, fetcher, store,
+      guild, fetcher, store,
       config: { getConfig: () => 'https://status.poke.com' },
       logger: { warn: fn(), error: fn(), info: fn() },
     });
@@ -176,7 +169,7 @@ describe('statusPoller.runTick', () => {
       err.code = 10008;
       throw err;
     });
-    const client = makeFakeClient({ fetchChannel: fn(async () => channel) });
+    const guild = makeGuild({ fetchChannel: fn(async () => channel) });
     const store = makeFakeStore({
       g1: {
         enabled: true, channelId: 'ch1',
@@ -186,7 +179,7 @@ describe('statusPoller.runTick', () => {
     });
     const fetcher = { fetchSummary: fn(async () => fixture('all-operational.json')) };
     const poller = createPoller({
-      client, fetcher, store,
+      guild, fetcher, store,
       config: { getConfig: () => 'https://status.poke.com' },
       logger: { warn: fn(), error: fn(), info: fn() },
     });
@@ -204,7 +197,7 @@ describe('statusPoller.runTick', () => {
       err.code = 10003;
       throw err;
     });
-    const client = makeFakeClient({ fetchChannel: deletedChannelFetch });
+    const guild = makeGuild({ fetchChannel: deletedChannelFetch });
     const store = makeFakeStore({
       g1: {
         enabled: true, channelId: 'ch-gone',
@@ -214,7 +207,7 @@ describe('statusPoller.runTick', () => {
     });
     const fetcher = { fetchSummary: fn(async () => fixture('all-operational.json')) };
     const poller = createPoller({
-      client, fetcher, store,
+      guild, fetcher, store,
       config: { getConfig: () => 'https://status.poke.com' },
       logger: { warn: fn(), error: fn(), info: fn() },
     });
@@ -227,19 +220,19 @@ describe('statusPoller.runTick', () => {
 
   test('skips the tick on fetch failure and does not post anything', async () => {
     const channel = makeFakeChannel();
-    const client = makeFakeClient({ fetchChannel: fn(async () => channel) });
+    const guild = makeGuild({ fetchChannel: fn(async () => channel) });
     const store = makeFakeStore({
       g1: { enabled: true, channelId: 'ch1', pinnedMessageId: 'msg-x', lastSummary: null },
     });
     const warn = fn();
     const fetcher = { fetchSummary: fn(async () => { throw new Error('down'); }), getConsecutiveFailures: () => 1 };
     const poller = createPoller({
-      client, fetcher, store,
+      guild, fetcher, store,
       config: { getConfig: () => 'https://status.poke.com' },
       logger: { warn, error: fn(), info: fn() },
     });
 
-    await poller.runTick();
+    await assert.rejects(poller.runTick(), /down/);
 
     assert.equal(channel.send.calls.length, 0);
     assert.ok(warn.calls.length > 0);

@@ -1,4 +1,5 @@
-const { SlashCommandBuilder, EmbedBuilder, PermissionFlagsBits } = require('discord.js');
+const { SlashCommandBuilder, EmbedBuilder, PermissionFlagsBits, MessageFlags } = require('discord.js');
+const { canManageMessages, denyStaffAction } = require('../utils/permissions');
 const admin = require('firebase-admin');
 const { mergeIssues } = require('../services/mergeIssues');
 
@@ -22,7 +23,8 @@ const commandData = new SlashCommandBuilder()
       .setRequired(false));
 
 async function execute(interaction) {
-  await interaction.deferReply();
+  if (!canManageMessages(interaction)) return denyStaffAction(interaction);
+  await interaction.deferReply({ flags: MessageFlags.Ephemeral });
 
   const targetId = interaction.options.getString('target').trim();
   const sourceIds = interaction.options.getString('sources')
@@ -61,6 +63,7 @@ async function execute(interaction) {
 }
 
 async function autocomplete(interaction) {
+  if (!canManageMessages(interaction)) return interaction.respond([]);
   const focused = interaction.options.getFocused().toLowerCase();
   try {
     const db = admin.firestore();

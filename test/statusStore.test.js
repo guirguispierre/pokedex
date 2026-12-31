@@ -34,20 +34,7 @@ function makeFakeDb() {
       };
     }
 
-    function where(field, op, value) {
-      return {
-        async get() {
-          const matches = [];
-          for (const [id, data] of docs.entries()) {
-            const v = data?.[field];
-            if (op === '==' && v === value) matches.push({ id, data: () => data });
-          }
-          return { docs: matches, empty: matches.length === 0 };
-        },
-      };
-    }
-
-    return { doc, where };
+    return { doc };
   }
 
   return { collection };
@@ -83,15 +70,6 @@ describe('statusStore', () => {
     assert.equal(res.channelId, 'ch1');
     assert.equal(res.pinnedMessageId, 'msg1');
     assert.equal(res.enabled, true);
-  });
-
-  test('listEnabled returns only enabled guilds', async () => {
-    await store.save('g1', { enabled: true });
-    await store.save('g2', { enabled: false });
-    await store.save('g3', { enabled: true });
-    const enabled = await store.listEnabled();
-    const ids = enabled.map(r => r.id).sort();
-    assert.deepEqual(ids, ['g1', 'g3']);
   });
 
   test('disable flips enabled to false and keeps other fields', async () => {

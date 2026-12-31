@@ -1,21 +1,13 @@
+const { serializeRecipe } = require('../recipes/public');
 const { toIsoString } = require('../utils/timestamps');
 
-function serializeRecord(record) {
-  return {
-    ...record,
-    createdAt: toIsoString(record.createdAt),
-    updatedAt: toIsoString(record.updatedAt),
-  };
-}
-
 function serializeIssue(issue) {
-  return { ...serializeRecord(issue), closedAt: toIsoString(issue.closedAt) };
-}
-
-function serializeRecipe(recipe) {
-  const result = serializeRecord(recipe);
-  if ('reviewedAt' in recipe) result.reviewedAt = toIsoString(recipe.reviewedAt);
-  return result;
+  return {
+    ...issue,
+    createdAt: toIsoString(issue.createdAt),
+    updatedAt: toIsoString(issue.updatedAt),
+    closedAt: toIsoString(issue.closedAt),
+  };
 }
 
 function queryLimit(value, fallback) {
@@ -23,16 +15,26 @@ function queryLimit(value, fallback) {
   return Number.isFinite(limit) ? Math.min(Math.max(limit, 1), 500) : fallback;
 }
 
-function filterRecipes(recipes, { tag, source, search }) {
+function publicRecipePage(records, { tag, source, search }) {
   const tagFilter = tag?.toLowerCase();
   const sourceFilter = source?.toLowerCase();
   const query = search?.toLowerCase();
-  return recipes.filter(recipe => {
-    const tags = Array.isArray(recipe.tags) ? recipe.tags : [];
-    if (tagFilter && !tags.some(t => t.toLowerCase() === tagFilter)) return false;
-    if (sourceFilter && recipe.source?.toLowerCase() !== sourceFilter) return false;
-    return !query || [recipe.title, recipe.description, ...tags].some(value => value?.toLowerCase().includes(query));
-  });
+  const recipes = [];
+  const contributors = new Set();
+  for (const record of records) {
+    const recipe = serializeRecipe(record);
+    if (!recipe) continue;
+    if (tagFilter && !recipe.tags.some(t => t.toLowerCase() === tagFilter)) continue;
+    if (sourceFilter && recipe.source.toLowerCase() !== sourceFilter) continue;
+    if (query && ![recipe.title, recipe.description, ...recipe.tags].some(value => value.toLowerCase().includes(query))) continue;
+    recipes.push(recipe);
+    if (Array.isArray(record.sharedBy)) {
+      for (const user of record.sharedBy) {
+        if (user?.id) contributors.add(user.id);
+      }
+    }
+  }
+  return { recipes, total: recipes.length, contributorCount: contributors.size };
 }
 
-module.exports = { serializeIssue, serializeRecipe, queryLimit, filterRecipes };
+module.exports = { serializeIssue, publicRecipePage, queryLimit };

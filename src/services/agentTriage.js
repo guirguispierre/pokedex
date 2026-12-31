@@ -109,6 +109,7 @@ async function triageIssue({ text, images = [], ctx, openrouter, parentMessage =
     { role: 'user', content: userContent },
   ];
 
+  const visibleIssueIds = new Set();
   let toolCallsMade = 0;
   let pendingImages = images;
   const metadata = () => ({ toolCallsMade, durationMs: Date.now() - startedAt, modelUsed: getConfig('model') });
@@ -131,6 +132,9 @@ async function triageIssue({ text, images = [], ctx, openrouter, parentMessage =
     if (!calls?.length) {
       const classification = parseClassification(response.content);
       if (!classification) return fallbackClassification(text, 'invalid_json', metadata());
+      // Only IDs returned by the scoped search can be used to link a follow-up.
+      const related = classification.evidence.related_issues?.filter(id => visibleIssueIds.has(id));
+      classification.evidence.related_issues = related?.length ? related : null;
       return { ...classification, agentMeta: metadata() };
     }
 
@@ -146,6 +150,9 @@ async function triageIssue({ text, images = [], ctx, openrouter, parentMessage =
       let args;
       try { args = JSON.parse(call.function?.arguments || '{}'); } catch { args = {}; }
       const result = await agentTools.dispatch(call.function?.name, args, ctx);
+      if (call.function.name === 'search_issues' && Array.isArray(result)) {
+        for (const issue of result) visibleIssueIds.add(issue.id);
+      }
       messages.push({ role: 'tool', tool_call_id: call.id, content: JSON.stringify(result).slice(0, 6000) });
       toolCallsMade++;
     }

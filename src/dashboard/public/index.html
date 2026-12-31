@@ -4,8 +4,6 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Pokedex — Issue Dashboard</title>
-  <link rel="preconnect" href="https://fonts.googleapis.com">
-  <link href="https://fonts.googleapis.com/css2?family=Outfit:wght@300;400;500;600;700&family=Fira+Code:wght@400;500&display=swap" rel="stylesheet">
   <style>
     :root {
       --gold: #f0c840;
@@ -33,7 +31,7 @@
     html { scroll-behavior: smooth; }
 
     body {
-      font-family: 'Outfit', sans-serif;
+      font-family: system-ui, sans-serif;
       background: var(--bg);
       color: var(--text);
       min-height: 100vh;
@@ -100,7 +98,7 @@
       border-radius: 12px;
       background: linear-gradient(135deg, var(--gold) 0%, #c88d10 100%);
       display: flex; align-items: center; justify-content: center;
-      font-family: 'Fira Code', monospace;
+      font-family: ui-monospace, monospace;
       font-weight: 700; font-size: 18px; color: var(--bg);
       box-shadow: 0 4px 24px rgba(240,200,64,0.3), inset 0 1px 0 rgba(255,255,255,0.3);
     }
@@ -131,7 +129,7 @@
     @keyframes blink { 0%,100% { opacity:1; } 50% { opacity:0.3; } }
 
     .btn {
-      font-family: 'Outfit', sans-serif;
+      font-family: system-ui, sans-serif;
       font-size: 13px; font-weight: 500;
       padding: 9px 18px;
       border-radius: var(--radius-sm);
@@ -205,7 +203,7 @@
     }
 
     .filter-select, .filter-input {
-      font-family: 'Outfit', sans-serif;
+      font-family: system-ui, sans-serif;
       font-size: 13px; font-weight: 400;
       padding: 10px 14px;
       border-radius: var(--radius-sm);
@@ -333,7 +331,7 @@
     .d-field { margin-bottom: 20px; }
     .d-label { font-size: 10px; color: var(--text-muted); text-transform: uppercase; letter-spacing: 2px; margin-bottom: 6px; font-weight: 500; }
     .d-value { color: var(--text-dim); font-size: 13px; line-height: 1.6; font-weight: 300; }
-    .d-value.mono { font-family: 'Fira Code', monospace; font-size: 11px; background: rgba(0,0,0,0.3); padding: 14px; border-radius: var(--radius-sm); border: 1px solid var(--glass-border); line-height: 1.7; }
+    .d-value.mono { font-family: ui-monospace, monospace; font-size: 11px; background: rgba(0,0,0,0.3); padding: 14px; border-radius: var(--radius-sm); border: 1px solid var(--glass-border); line-height: 1.7; }
     .d-tags { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 20px; }
 
     /* Animations */
@@ -388,6 +386,12 @@
         <button class="btn" id="refresh-btn">Refresh</button>
       </div>
     </div>
+
+    <form id="key-form" hidden autocomplete="off" style="margin-bottom:16px;">
+      <label for="api-key">Dashboard API key</label>
+      <input class="filter-input" id="api-key" type="password" required autocomplete="off">
+      <button class="btn" type="submit">Unlock</button>
+    </form>
 
     <div class="stats-grid anim" style="animation-delay:0.08s">
       <div class="stat-card glass" data-filter="all"><div class="stat-label">Total</div><div class="stat-value" id="stat-total">-</div></div>
@@ -467,12 +471,24 @@
     const liveBadge = document.querySelector('.live-badge');
     const loading = byId('loading');
     const refresh = byId('refresh-btn');
+    const keyForm = byId('key-form');
+    let apiKey = '';
+
+    keyForm.addEventListener('submit', event => {
+      event.preventDefault();
+      if (refresh.disabled) return;
+      apiKey = byId('api-key').value;
+      keyForm.reset();
+      loadData();
+    });
 
     async function loadData() {
       if (refresh.disabled) return;
       refresh.disabled = true;
       try {
-        const [data, stats] = await Promise.all([fetchJson('/api/issues'), fetchJson('/api/stats')]);
+        const headers = apiKey ? { 'X-API-Key': apiKey } : {};
+        const [data, stats] = await Promise.all([fetchJson('/api/issues', headers), fetchJson('/api/stats', headers)]);
+        keyForm.hidden = true;
         allIssues = data.issues;
         for (const key of ['total', 'open', 'closed']) byId(`stat-${key}`).textContent = stats[key] ?? 0;
         for (const key of ['critical', 'high', 'medium', 'low']) {
@@ -483,9 +499,24 @@
         liveBadge.classList.remove('offline');
         loading.style.display = 'none';
       } catch (err) {
-        liveBadge.textContent = 'Offline';
+        const locked = err.status === 401;
+        liveBadge.textContent = locked ? 'Locked' : 'Offline';
         liveBadge.classList.add('offline');
         loading.textContent = `Could not refresh issues. ${err.message}`;
+        if (locked || err.status === 403) {
+          if (locked) loading.textContent = apiKey ? 'Invalid dashboard API key.' : 'Enter your dashboard API key to view issues.';
+          apiKey = '';
+          keyForm.hidden = !locked;
+          allIssues = [];
+          byId('issue-list').replaceChildren();
+          byId('detail-body').replaceChildren();
+          byId('detail-title').textContent = '';
+          document.querySelectorAll('.stat-value').forEach(value => { value.textContent = '-'; });
+          byId('filter-count').textContent = '';
+          byId('issues-container').style.display = 'none';
+          byId('empty').style.display = 'none';
+          closeDetail();
+        }
         loading.style.display = 'block';
       } finally {
         refresh.disabled = false;
@@ -558,10 +589,8 @@
       const url = webUrl(attachment.url);
       const name = escapeHtml(attachment.name || 'Attachment');
       if (!url) return name;
-      const body = attachment.isImage
-        ? `<img src="${url}" alt="${name}" style="max-width:100%;border-radius:8px;border:1px solid var(--glass-border);">`
-        : `📎 ${name} (${Math.round((attachment.size || 0) / 1024)}KB)`;
-      return `<a href="${url}" target="_blank" rel="noopener noreferrer" style="display:block;margin:8px 0;color:var(--gold-soft);">${body}</a>`;
+      const label = `📎 ${name} (${Math.round((attachment.size || 0) / 1024)}KB)`;
+      return `<a href="${url}" target="_blank" rel="noopener noreferrer" style="display:block;margin:8px 0;color:var(--gold-soft);">${label}</a>`;
     }
 
     function showDetail(id) {
@@ -604,7 +633,9 @@
 
     refresh.addEventListener('click', loadData);
     loadData();
-    setInterval(loadData, 30000);
+    setInterval(() => {
+      if (keyForm.hidden) loadData();
+    }, 30000);
   </script>
 </body>
 </html>

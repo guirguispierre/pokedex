@@ -1,31 +1,33 @@
-const { test, describe } = require('node:test');
+const { test } = require('node:test');
 const assert = require('node:assert/strict');
-const { PermissionFlagsBits } = require('discord.js');
-const { canModerate } = require('../src/services/mcpApproval');
+const { PermissionFlagsBits, PermissionsBitField } = require('discord.js');
+const { canManageMessages } = require('../src/utils/permissions');
+const { syncPendingWebhookMessage, processPendingDecision } = require('../src/services/mcpApproval');
+const { fakeStaffChannel, fakeStaffGuild } = require('./helpers/staffChannels');
 
-function memberWith(flags) {
-  return {
-    permissions: {
-      has: (flag) => (BigInt(flags) & BigInt(flag)) !== 0n,
-    },
-  };
-}
+test('Manage Messages uses effective channel permissions and defaults to denying missing permissions', () => {
+  const staff = new PermissionsBitField(PermissionFlagsBits.ManageMessages);
+  const member = { permissions: staff };
+  assert.equal(canManageMessages({ member }), true);
+  assert.equal(canManageMessages({ member, memberPermissions: new PermissionsBitField() }), false);
+  assert.equal(canManageMessages({ memberPermissions: staff }), true);
+  assert.equal(canManageMessages({ member: {} }), false);
+  assert.equal(canManageMessages({}), false);
+});
 
-describe('canModerate', () => {
-  test('returns true when member has ManageMessages', () => {
-    assert.equal(canModerate(memberWith(PermissionFlagsBits.ManageMessages)), true);
-  });
-
-  test('returns false when member lacks ManageMessages', () => {
-    assert.equal(canModerate(memberWith(0n)), false);
-  });
-
-  test('returns false for null/undefined member', () => {
-    assert.equal(canModerate(null), false);
-    assert.equal(canModerate(undefined), false);
-  });
-
-  test('returns false when member has no permissions object', () => {
-    assert.equal(canModerate({}), false);
-  });
+test('MCP approvals and webhook replies stay in the configured private channel', async t => {
+  const staff = fakeStaffChannel();
+  const elsewhere = fakeStaffChannel({ id: 'other', name: 'general' });
+  const guild = fakeStaffGuild({ channels: [staff, elsewhere] });
+  const reply = t.mock.fn();
+  for (const channel of [elsewhere, staff]) {
+    if (channel === staff) staff.permissionsFor = () => ({ has: () => true });
+    assert.equal(await syncPendingWebhookMessage({ channel, guild, reply }), false);
+    for (const decision of ['approve', 'decline']) {
+      const result = await processPendingDecision({ channel, guild, decision, issueId: 'pending' });
+      assert.equal(result.ok, false);
+      assert.match(result.error, /private triage channel/);
+    }
+  }
+  assert.equal(reply.mock.callCount(), 0);
 });

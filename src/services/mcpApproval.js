@@ -4,7 +4,6 @@ const {
   ActionRowBuilder,
   ButtonBuilder,
   ButtonStyle,
-  PermissionFlagsBits,
 } = require('discord.js');
 const firestore = require('./firestore');
 const {
@@ -35,10 +34,6 @@ function extractIssueIdFromMessage(message) {
   }
 
   return extractIssueId(message.content);
-}
-
-function canModerate(member) {
-  return Boolean(member?.permissions?.has(PermissionFlagsBits.ManageMessages));
 }
 
 async function fetchIssueById(issueId) {
@@ -107,6 +102,8 @@ function buildPendingApprovalEmbed(issue, issueId) {
 }
 
 async function syncPendingWebhookMessage(message) {
+  const triageChannel = findTriageChannel(message.guild);
+  if (!triageChannel || triageChannel.id !== message.channel.id) return false;
   const resolved = await resolvePendingIssueFromMessage(message);
   if (!resolved) return false;
 
@@ -205,9 +202,9 @@ function buildApprovedTriagePayload(issue, issueId, username) {
 
 async function processPendingDecision({ guild, channel, issueId, decision, user }) {
   const approving = decision === 'approve';
-  const triageChannel = approving && findTriageChannel(guild);
-  if (approving && !triageChannel) {
-    return { ok: false, error: 'Triage channel not found. Approval was not completed.' };
+  const triageChannel = findTriageChannel(guild);
+  if (!triageChannel || triageChannel.id !== channel.id) {
+    return { ok: false, error: 'Use the configured private triage channel to review MCP issues.' };
   }
 
   const result = await decidePendingIssue(issueId, decision, user);
@@ -232,7 +229,6 @@ async function processPendingDecision({ guild, channel, issueId, decision, user 
 module.exports = {
   APPROVE_EMOJI,
   DECLINE_EMOJI,
-  canModerate,
   decidePendingIssue,
   processPendingDecision,
   syncPendingWebhookMessage,

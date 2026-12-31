@@ -12,7 +12,7 @@ const ERR_UNKNOWN_MESSAGE = 10008;
 const ERR_UNKNOWN_CHANNEL = 10003;
 const ERR_MISSING_PERMS = 50013;
 
-function createPoller({ client, fetcher, store, config, logger = console }) {
+function createPoller({ guild, fetcher, store, config, logger = console }) {
   let cronTask = null;
 
   function statusPageUrl() {
@@ -24,19 +24,19 @@ function createPoller({ client, fetcher, store, config, logger = console }) {
     const channelId = guildRecord.channelId;
     let channel;
     try {
-      channel = await client.channels.fetch(channelId);
+      channel = await guild.channels.fetch(channelId);
     } catch (err) {
       if (err?.code === ERR_UNKNOWN_CHANNEL) {
-        logger.info(`[status] channel ${channelId} gone for guild ${guildRecord.id}; disabling`);
-        await store.disable(guildRecord.id);
+        logger.info(`[status] channel ${channelId} gone for guild ${guild.id}; disabling`);
+        await store.disable(guild.id);
         return;
       }
       logger.warn(`[status] failed to fetch channel ${channelId}: ${err?.message}`);
       return;
     }
     if (!channel) {
-      logger.info(`[status] channel ${channelId} not found; disabling guild ${guildRecord.id}`);
-      await store.disable(guildRecord.id);
+      logger.info(`[status] channel ${channelId} not found; disabling guild ${guild.id}`);
+      await store.disable(guild.id);
       return;
     }
 
@@ -54,7 +54,7 @@ function createPoller({ client, fetcher, store, config, logger = console }) {
         await msg.edit({ embeds: [embed], components: [row] });
       } catch (err) {
         if (err?.code === ERR_UNKNOWN_MESSAGE) {
-          logger.info(`[status] pinned msg ${pinnedMessageId} gone for guild ${guildRecord.id}; creating new`);
+          logger.info(`[status] pinned msg ${pinnedMessageId} gone for guild ${guild.id}; creating new`);
           pinnedMessageId = null;
         } else if (err?.code === ERR_MISSING_PERMS) {
           logger.warn(`[status] missing permissions in channel ${channelId}`);
@@ -115,61 +115,30 @@ function createPoller({ client, fetcher, store, config, logger = console }) {
       }
     }
 
-    await store.save(guildRecord.id, {
+    await store.save(guild.id, {
       pinnedMessageId,
       lastSummary: rawSummary,
     });
   }
 
   async function runTick() {
-    let rawSummary;
-    try {
-      const apiUrl = config.getConfig('status_api_url') || 'https://status.poke.com/api/v2/summary.json';
-      rawSummary = await fetcher.fetchSummary(apiUrl);
-    } catch (err) {
-      const consecutive = fetcher.getConsecutiveFailures ? fetcher.getConsecutiveFailures() : 1;
-      logger.warn(`[status] fetch failed (${consecutive}): ${err?.message}`);
-      if (consecutive === 3) {
-        logger.error(`[status] 3 consecutive fetch failures; status page may be down`);
-      }
-      return;
-    }
-
-    let enabled;
-    try {
-      enabled = await store.listEnabled();
-    } catch (err) {
-      logger.warn(`[status] failed to list enabled guilds: ${err?.message}`);
-      return;
-    }
-
-    for (const g of enabled) {
-      try {
-        await applyToGuild(g, rawSummary);
-      } catch (err) {
-        logger.warn(`[status] guild ${g.id} tick failed: ${err?.message}`);
-      }
-    }
-  }
-
-  async function runTickForGuild(guildId) {
-    const g = await store.get(guildId);
-    if (!g || !g.enabled) return null;
-    let rawSummary;
-    try {
-      const apiUrl = config.getConfig('status_api_url') || 'https://status.poke.com/api/v2/summary.json';
-      rawSummary = await fetcher.fetchSummary(apiUrl);
-    } catch (err) {
-      logger.warn(`[status] on-demand fetch failed: ${err?.message}`);
-      throw err;
-    }
-    await applyToGuild(g, rawSummary);
-    return rawSummary;
+    const record = await store.get(guild.id);
+    if (!record?.enabled) return null;
+    const summary = await fetchOnce();
+    await applyToGuild(record, summary);
+    return summary;
   }
 
   async function fetchOnce() {
     const apiUrl = config.getConfig('status_api_url') || 'https://status.poke.com/api/v2/summary.json';
-    return fetcher.fetchSummary(apiUrl);
+    try {
+      return await fetcher.fetchSummary(apiUrl);
+    } catch (err) {
+      const consecutive = fetcher.getConsecutiveFailures?.() ?? 1;
+      logger.warn(`[status] fetch failed (${consecutive}): ${err?.message}`);
+      if (consecutive === 3) logger.error('[status] 3 consecutive fetch failures');
+      throw err;
+    }
   }
 
   function start() {
@@ -188,7 +157,7 @@ function createPoller({ client, fetcher, store, config, logger = console }) {
     }
   }
 
-  return { runTick, runTickForGuild, fetchOnce, start, stop };
+  return { runTick, fetchOnce, start, stop };
 }
 
 module.exports = { createPoller };

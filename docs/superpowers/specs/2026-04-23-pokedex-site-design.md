@@ -35,7 +35,7 @@ Add the assets Discord requires for bot verification (Terms of Service URL, Priv
 ### Configuration
 
 `src/lib/constants.ts` is the single source for:
-- `POKEDEX_APP_ID` — Discord application ID `1485773462927577189`
+- `POKEDEX_APP_ID` — your Discord application ID
 - `INVITE_PERMISSIONS` — bitmask `1632356527190` derived from actually-used Discord actions in `src/commands/` and `src/services/automod.js` (ban, kick, moderate, manage messages/channels/roles/threads, send/embed/attach/history, reactions, external emojis/stickers, mention everyone)
 - `INVITE_URL` — composed OAuth2 URL with `bot+applications.commands` scopes
 - `DASHBOARD_URL` — canonical Vercel URL for the admin dashboard

@@ -222,7 +222,7 @@ async function getIssueById(issueId) {
   return { id: doc.id, ...doc.data() };
 }
 
-async function updateIssueStatus(issueId, status, actorId) {
+async function updateIssueStatus(issueId, status, actorId, threadId) {
   const update = {
     status,
     updatedAt: admin.firestore.FieldValue.serverTimestamp(),
@@ -234,6 +234,7 @@ async function updateIssueStatus(issueId, status, actorId) {
     update.deletedAt = new Date().toISOString();
     update.deletedBy = actorId;
   } else if (status === 'open') {
+    if (threadId) update.threadId = threadId;
     for (const key of ['deletedAt', 'deletedBy', 'closedAt', 'closedBy', 'resolvedAt', 'resolvedBy', 'resolvedReason']) {
       update[key] = admin.firestore.FieldValue.delete();
     }

@@ -1,5 +1,6 @@
-const { SlashCommandBuilder, PermissionFlagsBits } = require('discord.js');
+const { SlashCommandBuilder, MessageFlags } = require('discord.js');
 const firestore = require('../services/firestore');
+const { canManageMessages } = require('../utils/permissions');
 
 /**
  * Returns the IDs of messages to exclude.
@@ -43,7 +44,7 @@ const data = new SlashCommandBuilder()
       .setDescription('Clear all exclusions in this thread (mods only)'));
 
 async function execute(interaction) {
-  await interaction.deferReply({ ephemeral: true });
+  await interaction.deferReply({ flags: MessageFlags.Ephemeral });
   try {
     const thread = interaction.channel;
     const issue = thread?.isThread?.() ? await firestore.getIssueByThreadId(thread.id) : null;
@@ -53,7 +54,7 @@ async function execute(interaction) {
       return;
     }
 
-    const isMod = interaction.member?.permissions?.has(PermissionFlagsBits.ManageMessages) ?? false;
+    const isMod = canManageMessages(interaction);
     const sub = interaction.options.getSubcommand();
 
     if (sub === 'last') {
@@ -88,11 +89,13 @@ async function execute(interaction) {
     }
 
     if (sub === 'status') {
-      const fresh = await firestore.getIssueById(issue.id);
-      const excludedCount = Array.isArray(fresh?.excludedMessageIds) ? fresh.excludedMessageIds.length : 0;
-      const excludedUsers = Array.isArray(fresh?.excludeModeUserIds) && fresh.excludeModeUserIds.length > 0
-        ? fresh.excludeModeUserIds.map(id => `<@${id}>`).join(', ')
-        : 'none';
+      const users = Array.isArray(issue.excludeModeUserIds) ? issue.excludeModeUserIds : [];
+      if (!isMod) {
+        const mode = users.includes(interaction.user.id) ? 'on' : 'off';
+        return interaction.editReply({ content: `Your exclude mode is **${mode}** in this thread.` });
+      }
+      const excludedCount = issue.excludedMessageIds?.length || 0;
+      const excludedUsers = users.map(id => `<@${id}>`).join(', ') || 'none';
       await interaction.editReply({
         content: `**Excluded messages:** ${excludedCount}\n**Exclude-mode users:** ${excludedUsers}`,
       });
@@ -113,7 +116,7 @@ async function execute(interaction) {
     if (interaction.deferred || interaction.replied) {
       await interaction.editReply({ content: 'Failed to update exclusions.' }).catch(() => {});
     } else {
-      await interaction.reply({ content: 'Failed to update exclusions.', ephemeral: true }).catch(() => {});
+      await interaction.reply({ content: 'Failed to update exclusions.', flags: MessageFlags.Ephemeral }).catch(() => {});
     }
   }
 }

@@ -1,4 +1,4 @@
-const { SlashCommandBuilder, EmbedBuilder, MessageFlags, PermissionFlagsBits, ChannelType } = require('discord.js');
+const { SlashCommandBuilder, EmbedBuilder, MessageFlags, ChannelType } = require('discord.js');
 const firestore = require('../services/firestore');
 const { postIssueEmbed, priorityColor } = require('../services/triage');
 const { classifyIssue } = require('../services/openrouter');
@@ -6,6 +6,7 @@ const { refreshTriageEmbedForIssue } = require('../services/addContext');
 const { collectAttachments } = require('../services/issueIntake');
 const { fetchChannelMessages } = require('../utils/channelMessages');
 const { toDate } = require('../utils/timestamps');
+const { canManageMessages, denyStaffAction } = require('../utils/permissions');
 
 const STATUS_CHOICES = [
   { name: 'Open', value: 'open' },
@@ -96,12 +97,9 @@ const commandData = new SlashCommandBuilder()
 async function execute(interaction) {
   const sub = interaction.options.getSubcommand();
 
-  if (['close', 'reopen', 'assign', 'note', 'revive', 'recover'].includes(sub)) {
-    if (!interaction.member.permissions.has(PermissionFlagsBits.ManageMessages)) {
-      return interaction.reply({ content: 'You need **Manage Messages** permission to do that.', ephemeral: true });
-    }
-  }
+  if (sub !== 'mine' && sub !== 'status' && !canManageMessages(interaction)) return denyStaffAction(interaction);
 
+  await interaction.deferReply({ flags: MessageFlags.Ephemeral });
   switch (sub) {
     case 'close': return handleClose(interaction);
     case 'reopen': return handleReopen(interaction);
@@ -116,12 +114,11 @@ async function execute(interaction) {
     case 'revive': return handleRevive(interaction);
     case 'recover': return handleRecover(interaction);
     default:
-      return interaction.reply({ content: 'Unknown subcommand.', ephemeral: true });
+      return interaction.editReply('Unknown subcommand.');
   }
 }
 
 async function handleClose(interaction) {
-  await interaction.deferReply({ ephemeral: true });
   const issueId = interaction.options.getString('id');
   const reason = interaction.options.getString('reason') || 'Resolved';
 
@@ -156,7 +153,6 @@ async function handleClose(interaction) {
 }
 
 async function handleReopen(interaction) {
-  await interaction.deferReply({ ephemeral: true });
   const issueId = interaction.options.getString('id');
 
   const issue = await firestore.getIssueById(issueId);
@@ -188,64 +184,59 @@ async function handleReopen(interaction) {
 }
 
 async function handleRevive(interaction) {
-  await interaction.deferReply({ ephemeral: true });
   const issueId = interaction.options.getString('id');
   const targetUser = interaction.options.getUser('user');
 
   const issue = await firestore.getIssueById(issueId);
   if (!issue) return interaction.editReply(`Issue \`${issueId}\` not found.`);
 
-  // Reopen the issue if it's not already open
-  if (issue.status !== 'open') {
-    await firestore.updateIssueStatus(issueId, 'open', null);
+  const reporterId = targetUser?.id || issue.reporterId;
+  if (!reporterId || reporterId === 'unknown') {
+    return interaction.editReply('Choose the reporter with the `user` option.');
+  }
+  if (interaction.channel.type !== ChannelType.GuildText) {
+    return interaction.editReply('Run this in a text channel where the reporter can join a private thread.');
   }
 
-  const updatedIssue = await firestore.getIssueById(issueId);
+  // Prepare the private conversation before reopening or sharing anything with the reporter.
+  let thread;
+  try {
+    thread = await interaction.channel.threads.create({
+      name: 'Issue follow-up',
+      type: ChannelType.PrivateThread,
+      invitable: false,
+      autoArchiveDuration: 1440,
+      reason: `Revived issue ${issueId} for additional context`,
+    });
+    await thread.members.add(interaction.user.id);
+    if (reporterId !== interaction.user.id) await thread.members.add(reporterId);
+    await firestore.updateIssueStatus(issueId, 'open', null, thread.id);
+  } catch (error) {
+    if (thread) await thread.setArchived(true).catch(() => {});
+    console.error('Could not prepare the private follow-up thread:', error.message);
+    return interaction.editReply('Could not reopen this issue. Check private thread permissions and reporter access.');
+  }
 
-  // Re-post the triage embed since the old one was likely deleted
-  await postIssueEmbed(interaction.guild, updatedIssue, issueId);
-  // Determine who to ping — explicit user or original reporter
-  const reporterMention = targetUser
-    ? `<@${targetUser.id}>`
-    : (issue.reporterId ? `<@${issue.reporterId}>` : issue.reporterName || 'the reporter');
-
-  // Create a thread in the current channel for the conversation
-  const threadName = `${(issue.category || 'issue').replace(/_/g, ' ')}: ${(issue.summary || issueId).slice(0, 80)}`;
-  const thread = await interaction.channel.threads.create({
-    name: threadName,
-    autoArchiveDuration: 1440,
-    reason: `Revived issue ${issueId} for additional context`,
-  });
-
-  // Link the thread to the issue so thread.js auto-handles future messages
-  await firestore.updateIssueThreadId(issueId, thread.id);
-
-  // Send the intro embed so Pokedex starts the conversation
-  const color = priorityColor(issue.priority);
-  const introEmbed = new EmbedBuilder()
-    .setColor(color)
-    .setTitle('Issue Revived — Need More Context')
-    .setDescription(
-      `This issue was previously deleted but has been reopened so we can gather more information.\n\n` +
-      `**Summary:** ${issue.summary || 'N/A'}\n` +
-      `**Priority:** ${issue.priority || 'unclassified'}\n` +
-      `**Category:** ${(issue.category || 'other').replace(/_/g, ' ')}`
-    )
-    .addFields(
-      { name: 'Original Report', value: (issue.text || 'No description').slice(0, 1024) },
-      { name: 'What to do', value: 'Please share any additional details, steps to reproduce, screenshots, or context that can help us investigate. Just type in this thread and I\'ll track everything automatically.' },
-    )
-    .setFooter({ text: `Issue ID: ${issueId}` })
-    .setTimestamp();
-
-  await thread.send({ content: `${reporterMention}`, embeds: [introEmbed] });
-
-  await interaction.editReply(`Revived issue \`${issueId}\` — thread created: ${thread.toString()}`);
+  const failures = [];
+  try {
+    await thread.send({
+      content: `<@${reporterId}> We reopened your report. Please reply here with any additional details, steps to reproduce, or screenshots.`,
+      allowedMentions: { users: [reporterId] },
+    });
+  } catch {
+    failures.push('Could not send the reporter a follow-up.');
+  }
+  try {
+    const updatedIssue = await firestore.getIssueById(issueId);
+    const posted = await postIssueEmbed(interaction.guild, updatedIssue, issueId);
+    if (!posted) failures.push('No triage message was posted.');
+  } catch {
+    failures.push('Could not refresh the triage message.');
+  }
+  return interaction.editReply([`Revived issue \`${issueId}\` in ${thread}.`, ...failures].join(' '));
 }
 
 async function handleRecover(interaction) {
-  await interaction.deferReply({ ephemeral: true });
-
   // Resolve the thread — either from the option or the current channel
   const threadOption = interaction.options.getChannel('thread');
   const thread = threadOption || (interaction.channel.isThread() ? interaction.channel : null);
@@ -337,7 +328,9 @@ async function handleRecover(interaction) {
     .setTimestamp();
 
   const mention = reporter ? `<@${reporter.id}>` : '';
-  await thread.send({ content: mention, embeds: [recoverEmbed] });
+  await thread.send({
+    content: mention, embeds: [recoverEmbed], allowedMentions: { users: reporter ? [reporter.id] : [] },
+  });
 
   // Ask the follow-up question if the AI generated one
   if (classification.follow_up) {
@@ -348,7 +341,6 @@ async function handleRecover(interaction) {
 }
 
 async function handleView(interaction) {
-  await interaction.deferReply({ ephemeral: true });
   const issueId = interaction.options.getString('id');
 
   const issue = await firestore.getIssueById(issueId);
@@ -416,7 +408,6 @@ async function handleView(interaction) {
 }
 
 async function handleList(interaction) {
-  await interaction.deferReply({ ephemeral: true });
   const filter = interaction.options.getString('filter');
   const limit = Math.min(Math.max(interaction.options.getInteger('limit') ?? 10, 1), 25);
 
@@ -436,8 +427,6 @@ async function handleList(interaction) {
 }
 
 async function handleStatus(interaction) {
-  await interaction.deferReply({ ephemeral: true });
-
   const counts = await firestore.getIssueCounts();
 
   const priorityLines = Object.entries(counts.byPriority)
@@ -461,16 +450,18 @@ async function handleStatus(interaction) {
     embed.addFields({ name: 'Open by Priority', value: priorityLines.join('\n') });
   }
 
-  embed.setFooter({ text: 'Use /issue list to see details' }).setTimestamp();
+  const help = canManageMessages(interaction) ? 'Use /issue list to see details' : 'Use /issue mine to see your reports';
+  embed.setFooter({ text: help }).setTimestamp();
   await interaction.editReply({ embeds: [embed] });
 }
 
 async function handleMine(interaction) {
-  await interaction.deferReply({ ephemeral: true });
   const status = interaction.options.getString('status') || 'all';
   const limit = Math.min(Math.max(interaction.options.getInteger('limit') ?? 5, 1), 10);
 
-  const issues = await firestore.getRecentIssuesByReporter(interaction.user.id, { status, limit });
+  const reports = await firestore.getRecentIssuesByReporter(interaction.user.id, { status, limit });
+  const issues = reports.filter(issue => issue.reporterId === interaction.user.id
+    && (!issue.guildId || issue.guildId === interaction.guildId));
   if (issues.length === 0) {
     return interaction.editReply(`No ${status === 'all' ? '' : `${status} `}issues found for you yet.`);
   }
@@ -484,7 +475,6 @@ async function handleMine(interaction) {
 }
 
 async function handleSearch(interaction) {
-  await interaction.deferReply({ ephemeral: true });
   const query = interaction.options.getString('query');
   const status = interaction.options.getString('status') || 'all';
   const limit = Math.min(Math.max(interaction.options.getInteger('limit') ?? 8, 1), 10);
@@ -504,7 +494,6 @@ async function handleSearch(interaction) {
 }
 
 async function handleAssign(interaction) {
-  await interaction.deferReply({ ephemeral: true });
   const issueId = interaction.options.getString('id');
   const assignee = interaction.options.getUser('user') || interaction.user;
 
@@ -524,7 +513,6 @@ async function handleAssign(interaction) {
 }
 
 async function handleNote(interaction) {
-  await interaction.deferReply({ ephemeral: true });
   const issueId = interaction.options.getString('id');
   const noteText = interaction.options.getString('note').trim();
 
@@ -544,7 +532,6 @@ async function handleNote(interaction) {
 }
 
 async function handleContext(interaction) {
-  await interaction.deferReply({ ephemeral: true });
   const issueId = interaction.options.getString('id');
   const text = interaction.options.getString('text').trim();
 
@@ -587,8 +574,9 @@ async function replyIssueList(interaction, template, issues) {
   // Discord's 6,000-character budget is shared by all embeds in a message.
   let page = EmbedBuilder.from(template);
   const pages = [page];
+  const showAssignee = canManageMessages(interaction);
   for (const issue of issues) {
-    const field = issueListField(issue);
+    const field = issueListField(issue, showAssignee);
     if (page.length + field.name.length + field.value.length > 6000) {
       page = EmbedBuilder.from(template);
       pages.push(page);
@@ -602,10 +590,10 @@ async function replyIssueList(interaction, template, issues) {
   }
 }
 
-function issueListField(issue) {
+function issueListField(issue, showAssignee) {
   const status = (issue.status || 'open').toUpperCase();
   const category = issue.category?.replace(/_/g, ' ') || 'other';
-  const assignee = issue.assigneeName ? ` • assigned: ${issue.assigneeName}` : '';
+  const assignee = showAssignee && issue.assigneeName ? ` • assigned: ${issue.assigneeName}` : '';
   const hasMessageLink = issue.guildId && issue.channelId && issue.messageId
     && issue.channelId !== 'mcp'
     && !String(issue.messageId).startsWith('mcp-');
@@ -656,6 +644,7 @@ function updateTriageEmbed(guild, issue, issueId, action, detail, username) {
 }
 
 async function autocomplete(interaction) {
+  if (!canManageMessages(interaction)) return interaction.respond([]);
   const focused = interaction.options.getFocused().toLowerCase();
   try {
     const issues = await firestore.getAllIssues(50);

@@ -1,7 +1,8 @@
 const { MessageFlags } = require('discord.js');
 const { hasOpenRouterConfig } = require('./config/featureGates');
 const firestore = require('./services/firestore');
-const { canModerate, processPendingDecision } = require('./services/mcpApproval');
+const { processPendingDecision } = require('./services/mcpApproval');
+const { hasPermission, canManageMessages, denyStaffAction } = require('./utils/permissions');
 const { handleTriageButton, handleDuplicateButton } = require('./services/triageActions');
 const { safeInteractionReply } = require('./utils/safeInteractionReply');
 
@@ -28,6 +29,13 @@ async function handleInteraction(interaction, commands) {
 
     const command = commands.get(interaction.commandName);
     if (!command) return;
+    // Guild overrides can change command visibility. Enforce the declared
+    // permissions here too, before even looking up autocomplete choices.
+    const required = command.data.default_member_permissions;
+    if (required != null && !hasPermission(interaction, BigInt(required))) {
+      if (autocomplete) return await interaction.respond([]);
+      return safeInteractionReply(interaction, 'You do not have permission to use this command here.');
+    }
     const missing = unavailableService(command, interaction);
     if (autocomplete) {
       if (missing || !command.autocomplete) return await interaction.respond([]);
@@ -72,9 +80,7 @@ async function handleButton(interaction, commands) {
 async function handlePendingDecision(interaction) {
   const match = /^mcp_(approve|decline|delete)_(.+)$/.exec(interaction.customId);
   if (!match) return;
-  if (!canModerate(interaction.member)) {
-    return safeInteractionReply(interaction, 'You need **Manage Messages** permission to approve or decline MCP issues.');
-  }
+  if (!canManageMessages(interaction)) return denyStaffAction(interaction);
   await interaction.deferReply({ flags: MessageFlags.Ephemeral });
   const result = await processPendingDecision({
     guild: interaction.guild,

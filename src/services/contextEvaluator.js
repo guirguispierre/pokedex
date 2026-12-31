@@ -126,7 +126,7 @@ async function maybeMoveTriageEmbedAcrossChannels(guild, oldIssue, newClassifica
   const newTarget = newClassification.target || oldTarget;
   if (oldTarget === newTarget) return; // No move needed.
 
-  const oldChannel = await resolveTriageChannel(guild, oldIssue);
+  const oldChannel = resolveTriageChannel(guild, oldIssue);
   const newChannel = findTriageChannel(guild, newTarget);
   if (!oldChannel || !newChannel || oldChannel.id === newChannel.id) return;
 
@@ -141,14 +141,16 @@ async function maybeMoveTriageEmbedAcrossChannels(guild, oldIssue, newClassifica
   }
 
   // Only replace the original once the new message exists.
-  if (oldIssue.triageMessageId) {
+  if (oldIssue.triageMessageId && resolveTriageChannel(guild, oldIssue)?.id === oldChannel.id) {
     try {
       const oldMsg = await oldChannel.messages.fetch(oldIssue.triageMessageId);
       const stubEmbed = buildIssueEmbed(
         { ...oldIssue, ...newClassification, summary: `[Moved to #${newChannel.name}]: ${newClassification.summary || oldIssue.summary}` },
         issueId
       );
-      await oldMsg.edit({ embeds: [stubEmbed] });
+      if (resolveTriageChannel(guild, oldIssue)?.id === oldChannel.id) {
+        await oldMsg.edit({ embeds: [stubEmbed] });
+      }
     } catch (err) {
       console.error('maybeMoveTriageEmbedAcrossChannels: edit old failed', err.message);
     }

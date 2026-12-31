@@ -1,3 +1,4 @@
+const { isPublicChannel } = require('../utils/publicChannel');
 const { SlashCommandBuilder, EmbedBuilder, PermissionFlagsBits } = require('discord.js');
 const admin = require('firebase-admin');
 
@@ -94,6 +95,7 @@ async function handleStarReaction(reaction, user) {
   if (reaction.emoji.name !== '⭐') return;
 
   const message = reaction.message;
+  if (!isPublicChannel(message.channel)) return;
   if (message.partial) {
     try { await message.fetch(); } catch { return; }
   }

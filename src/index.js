@@ -18,6 +18,13 @@ const { syncPendingWebhookMessage } = require('./services/mcpApproval');
 const { handleInteraction } = require('./interactions');
 const { startDashboard } = require('./dashboard/server');
 const { installShutdown } = require('./utils/shutdown');
+const { hasDiscordConfig } = require('./config/featureGates');
+const { guildEvents } = require('./utils/guildEvents');
+
+if (!hasDiscordConfig()) {
+  console.error('Set DISCORD_TOKEN, DISCORD_APP_ID and DISCORD_GUILD_ID to start the bot.');
+  process.exit(1);
+}
 
 const commandMap = loadCommands();
 const client = new Client({
@@ -27,12 +34,13 @@ const client = new Client({
     GatewayIntentBits.MessageContent,
     GatewayIntentBits.GuildMessageReactions,
     GatewayIntentBits.GuildMembers,
-    GatewayIntentBits.GuildPresences,
   ],
+  allowedMentions: { parse: [], repliedUser: false },
   partials: [Partials.Message, Partials.Reaction],
 });
 
 installShutdown(client);
+const onGuild = guildEvents(client, process.env.DISCORD_GUILD_ID);
 
 async function runFirebaseFeature(label, fn) {
   if (!firestore.isEnabled()) return false;
@@ -59,27 +67,29 @@ client.once('clientReady', async () => {
 
   // Set rich presence
   client.user.setPresence({
-    activities: [{ name: 'for bugs | /help + @pierre for support', type: ActivityType.Watching }],
+    activities: [{ name: 'for bugs | /help', type: ActivityType.Watching }],
     status: 'online',
   });
 
   // Check for triage channel
   const guild = client.guilds.cache.get(process.env.DISCORD_GUILD_ID);
-  if (guild && triage.isTriageEnabled()) {
+  if (!guild) {
+    console.warn('Configured server is unavailable. Background jobs will not start.');
+    return;
+  }
+  if (triage.isTriageEnabled()) {
     const triageChannel = triage.findTriageChannel(guild);
     if (!triageChannel) {
-      const warning = `WARNING: Triage channel "${config.getConfig('triage_channel')}" not found. Please create it and restart the bot, or set POKEDEX_DISABLE_TRIAGE=true for local dev.`;
-      console.warn(warning);
-      guild.systemChannel?.send(warning).catch(() => {});
+      console.warn('[triage] No unique private triage channel found. Check channel settings and permissions.');
     }
 
     // Start digest scheduler
     triage.startDigestScheduler(guild);
-  } else if (guild) {
+  } else {
     console.log('[triage] disabled (POKEDEX_DISABLE_TRIAGE=true)');
   }
 
-  commandMap.get('raffle').resumeActiveRaffles(client).catch((err) => console.error('[raffle] failed to resume active raffles:', err));
+  await runFirebaseFeature('resuming raffles', () => commandMap.get('raffle').resumeActiveRaffles(guild));
 
   if (firestore.isEnabled() && config.getConfig('status_enabled')) {
     try {
@@ -89,7 +99,7 @@ client.once('clientReady', async () => {
         timeoutMs: config.getConfig('status_fetch_timeout_ms') || 10000,
       });
       const statusPoller = createStatusPoller({
-        client,
+        guild,
         fetcher: statusFetcher,
         store: statusStore,
         config,
@@ -102,7 +112,7 @@ client.once('clientReady', async () => {
 });
 
 // Handle @mentions, thread follow-ups, and webhook pending messages
-client.on('messageCreate', async (message) => {
+onGuild('messageCreate', async (message) => {
   if (message.webhookId) {
     const handled = await runFirebaseFeature('webhook pending', () => syncPendingWebhookMessage(message));
     if (handled) return;
@@ -146,45 +156,45 @@ client.on('messageCreate', async (message) => {
 
 // Track deleted messages per author for the /graveyard leaderboard.
 // Firebase-backed, so it no-ops in local dev without Firebase.
-client.on('messageDelete', async (message) => {
+onGuild('messageDelete', async (message) => {
   await runFirebaseFeature('deleted message tracking', () => commandMap.get('graveyard').trackDeletedMessage(message));
 });
 
-client.on('messageDeleteBulk', async (messages) => {
+onGuild('messageDeleteBulk', async (messages) => {
   await runFirebaseFeature('bulk deleted message tracking', () => commandMap.get('graveyard').trackBulkDeletedMessages(messages));
 });
 
-client.on('threadCreate', async (thread) => {
+onGuild('threadCreate', async (thread) => {
   await runFirebaseFeature('forum post', () => handleForumPost(thread));
   await runFirebaseFeature('recipe auto-scrape', () => handleAutoScrape(thread));
 });
 
 // Handle emoji reactions
-client.on('messageReactionAdd', async (reaction, user) => {
+onGuild('messageReactionAdd', async (reaction, user) => {
   await runFirebaseFeature('reaction issue trigger', () => handleReaction(reaction, user));
   await runFirebaseFeature('starboard', () => commandMap.get('starboard').handleStarReaction(reaction, user));
   await runFirebaseFeature('reaction role add', () => commandMap.get('reactionrole').handleReactionRoleAdd(reaction, user));
 });
 
 // Reaction role removal
-client.on('messageReactionRemove', async (reaction, user) => {
+onGuild('messageReactionRemove', async (reaction, user) => {
   if (reaction.partial) await reaction.fetch().catch(() => {});
   await runFirebaseFeature('reaction role remove', () => commandMap.get('reactionrole').handleReactionRoleRemove(reaction, user));
 });
 
 // Welcome / Goodbye
-client.on('guildMemberAdd', async (member) => {
+onGuild('guildMemberAdd', async (member) => {
   // AutoMod raid detection is Firebase-backed; skip in local dev without Firebase.
   await runFirebaseFeature('automod raid check', () => automod.handleJoin(member));
 
   await runFirebaseFeature('member welcome', () => commandMap.get('welcome').handleMemberJoin(member));
 });
 
-client.on('guildMemberRemove', async (member) => {
+onGuild('guildMemberRemove', async (member) => {
   await runFirebaseFeature('member leave', () => commandMap.get('welcome').handleMemberLeave(member));
 });
 
-client.on('interactionCreate', interaction => handleInteraction(interaction, commandMap));
+onGuild('interactionCreate', interaction => handleInteraction(interaction, commandMap));
 
 async function main() {
   firestore.init();

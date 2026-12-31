@@ -1,4 +1,4 @@
-const { SlashCommandBuilder, EmbedBuilder, ChannelType, PermissionFlagsBits } = require('discord.js');
+const { SlashCommandBuilder, EmbedBuilder, ChannelType, PermissionFlagsBits, MessageFlags } = require('discord.js');
 const admin = require('firebase-admin');
 const firestore = require('../services/firestore');
 const { classifyIssue } = require('../services/openrouter');
@@ -8,6 +8,7 @@ const { postIssueEmbed, priorityColor } = require('../services/triage');
 const { refreshTriageEmbedForIssue } = require('../services/addContext');
 const { collectAttachments, findMatchingIssue } = require('../services/issueIntake');
 const { fetchChannelMessages } = require('../utils/channelMessages');
+const { canManageMessages, denyStaffAction } = require('../utils/permissions');
 
 const commandData = new SlashCommandBuilder()
   .setName('feedback-triage')
@@ -47,35 +48,21 @@ const commandData = new SlashCommandBuilder()
       .setDescription('AI-scan all open issues for duplicates and merge them automatically'));
 
 async function execute(interaction) {
+  if (!canManageMessages(interaction)) return denyStaffAction(interaction);
+  await interaction.deferReply({ flags: MessageFlags.Ephemeral });
   const subcommand = interaction.options.getSubcommand();
+  if (subcommand === 'scrape') return executeScrape(interaction);
+  if (subcommand === 'reorganize') return executeReorganize(interaction);
 
-  if (subcommand === 'merge') {
-    return executeMerge(interaction);
+  const channel = interaction.channel;
+  if (!channel.isThread() || channel.parent?.type !== ChannelType.GuildForum) {
+    return interaction.editReply('This command must be used inside a **forum post** (e.g. #feedback).');
   }
-
-  if (subcommand === 'scrape') {
-    return executeScrape(interaction);
-  }
-
-  if (subcommand === 'reorganize') {
-    return executeReorganize(interaction);
-  }
-
-  return executeTriage(interaction);
+  return subcommand === 'merge' ? executeMerge(interaction) : executeTriage(interaction);
 }
 
 async function executeTriage(interaction) {
   const channel = interaction.channel;
-
-  // Must be used inside a forum thread
-  if (!channel.isThread() || !channel.parent || channel.parent.type !== ChannelType.GuildForum) {
-    return interaction.reply({
-      content: 'This command must be used inside a **forum post** (e.g. #feedback).',
-      ephemeral: true,
-    });
-  }
-
-  await interaction.deferReply();
 
   const result = await processOneThread(interaction.guild, channel, channel.parent, 'feedback-triage');
   if (result.outcome === 'skipped') {
@@ -91,16 +78,6 @@ async function executeTriage(interaction) {
  */
 async function executeMerge(interaction) {
   const channel = interaction.channel;
-
-  // Must be used inside a forum thread
-  if (!channel.isThread() || !channel.parent || channel.parent.type !== ChannelType.GuildForum) {
-    return interaction.reply({
-      content: 'This command must be used inside a **forum post** (e.g. #feedback).',
-      ephemeral: true,
-    });
-  }
-
-  await interaction.deferReply();
 
   const targetId = interaction.options.getString('target').trim();
   const targetData = await firestore.getIssueById(targetId);
@@ -179,16 +156,11 @@ async function executeScrape(interaction) {
     || interaction.guild.channels.cache.find(ch => ch.type === ChannelType.GuildForum && ch.name.toLowerCase().includes('feedback'));
 
   if (!forumChannel || forumChannel.type !== ChannelType.GuildForum) {
-    return interaction.reply({
-      content: 'Could not find a feedback forum channel. Use the `forum` option to specify one.',
-      ephemeral: true,
-    });
+    return interaction.editReply('Could not find a feedback forum channel. Use the `forum` option to specify one.');
   }
 
   const includeArchived = interaction.options.getBoolean('include-archived') ?? false;
   const maxPosts = interaction.options.getInteger('limit') || 50;
-
-  await interaction.deferReply();
 
   // --- Fetch all threads from the forum ---
   const threads = [];
@@ -369,7 +341,9 @@ async function processOneThread(guild, thread, forumChannel, source = 'feedback-
 
   const linked = await firestore.getIssueByThreadId(thread.id);
   const classification = linked ? null : await classifyIssue(fullText);
-  const match = linked ? null : await findMatchingIssue(classification, fullText);
+  const match = linked ? null : await findMatchingIssue(classification, fullText, {
+    guild, channel: thread, channelId: thread.id, reporterId: thread.ownerId,
+  });
   const existing = linked || match?.issue;
   if (existing) {
     const issue = await firestore.importForumContext(existing.id, {
@@ -425,8 +399,6 @@ async function processOneThread(guild, thread, forumChannel, source = 'feedback-
  * Reorganize — AI-scan all open issues for duplicate clusters and merge them.
  */
 async function executeReorganize(interaction) {
-  await interaction.deferReply();
-
   // Fetch all open issues
   const openIssues = await firestore.getOpenIssues(100);
   if (openIssues.length < 2) {
@@ -644,6 +616,7 @@ function refreshTriageEmbed(guild, issue, issueId, reporterCount) {
 }
 
 async function autocomplete(interaction) {
+  if (!canManageMessages(interaction)) return interaction.respond([]);
   const focused = interaction.options.getFocused().toLowerCase();
   try {
     const db = admin.firestore();

@@ -10,10 +10,10 @@ const {
 const { canBotReplyInThread } = require('./thread');
 const { getStarterMessage } = require('../utils/getStarterMessage');
 
-async function evaluateStarter(starterMessage, issue) {
+async function evaluateStarter(starterMessage, issue, report = issue) {
   try {
     const history = buildConversationHistory([starterMessage], issue);
-    const evaluation = await evaluateContext(issue, history);
+    const evaluation = await evaluateContext(report, history);
     await processConversationResponse(starterMessage, issue, issue.id, evaluation, {
       canReply: () => canBotReplyInThread(starterMessage.channel.id),
     });
@@ -39,13 +39,7 @@ async function notifyMerge(thread, match, issue) {
       "This feedback matches an existing issue. I've added your report as additional context.\n\n" +
       'Future messages here will automatically update the issue.'
     )
-    .addFields(
-      { name: 'Existing Issue', value: (issue.summary || 'No summary').slice(0, 1024), inline: false },
-      { name: 'Match', value: `${Math.round(match.score * 100)}%`, inline: true },
-      { name: 'Priority', value: issue.priority || 'unclassified', inline: true },
-      { name: 'Reporters', value: `**${reporterCount}**`, inline: true },
-    )
-    .setFooter({ text: `Issue ID: ${issue.id}` })
+    .addFields({ name: 'Match', value: `${Math.round(match.score * 100)}%`, inline: true })
     .setTimestamp();
   await thread.send({ embeds: [embed] });
 }
@@ -91,17 +85,16 @@ async function handleForumPost(thread) {
   const tags = thread.parent.availableTags || [];
   const forumTags = (thread.appliedTags || []).map(id => tags.find(t => t.id === id)?.name || 'unknown');
   const attachments = collectAttachments(starter.attachments);
+  const report = { ...reporter, guild, channel: thread, channelId: thread.id, messageId: starter.id };
   let classification;
   try {
-    classification = await classifyReport(`${thread.name}\n\n${text}`, attachments, {
-      ...reporter, guild, channelId: thread.parentId || thread.id,
-    });
+    classification = await classifyReport(`${thread.name}\n\n${text}`, attachments, report);
   } catch (err) {
     await firestore.updateIssueFields(issueId, { initialProcessing: false, reasoning: 'Classification failed' });
     throw err;
   }
 
-  const match = await findMatchingIssue(classification, text, issueId);
+  const match = await findMatchingIssue(classification, text, report, issueId);
   if (match) {
     let merged;
     try {
@@ -123,7 +116,7 @@ async function handleForumPost(thread) {
     // After deleting the placeholder, a Discord error must never resurrect it.
     if (merged) {
       await notifyMerge(thread, match, merged).catch(err => console.error('Merge notification failed:', err.message));
-      await evaluateStarter(starter, merged);
+      await evaluateStarter(starter, merged, { ...classification, text });
       return;
     }
   }

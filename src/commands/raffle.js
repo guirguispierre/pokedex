@@ -443,19 +443,19 @@ function scheduleRaffleEnd(message, raffle) {
   }, Math.max(0, raffle.endsAt - Date.now()));
 }
 
-async function resumeActiveRaffles(client) {
+async function resumeActiveRaffles(guild) {
   const savedRaffles = await firestore.listActiveRaffles();
   let resumed = 0;
 
   for (const saved of savedRaffles) {
-    if (!saved.messageId || !saved.channelId) continue;
+    if (!saved.messageId || !saved.channelId || !isRaffleInGuild(saved, guild.id)) continue;
     const raffle = raffles.get(saved.messageId) || hydrateRaffle(saved);
     raffles.set(saved.messageId, raffle);
 
     if (!raffle.endsAt || raffle.endedAt) continue;
 
     try {
-      const channel = await client.channels.fetch(raffle.channelId);
+      const channel = await guild.channels.fetch(raffle.channelId);
       const message = await channel.messages.fetch(raffle.messageId);
       await refreshRaffleMessage(message, raffle);
       scheduleRaffleEnd(message, raffle);
@@ -538,7 +538,7 @@ async function execute(interaction) {
 async function executeAction(interaction, raffle, action) {
   let message;
   try {
-    const channel = await interaction.client.channels.fetch(raffle.channelId || interaction.channelId);
+    const channel = await interaction.guild.channels.fetch(raffle.channelId || interaction.channelId);
     message = await channel.messages.fetch(raffle.messageId);
   } catch {
     return interaction.editReply({ content: 'I could not find the original raffle message. It may have been deleted.' });

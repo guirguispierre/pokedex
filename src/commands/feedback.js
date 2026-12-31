@@ -1,7 +1,8 @@
-const { SlashCommandBuilder, EmbedBuilder } = require('discord.js');
+const { SlashCommandBuilder, EmbedBuilder, MessageFlags } = require('discord.js');
 const { requestJsonContent, parseJsonContent } = require('../services/openrouter');
 const { findTriageChannel, priorityColor, buildFeedbackThemeButtons } = require('../services/triage');
 const firestore = require('../services/firestore');
+const { canManageMessages, denyStaffAction } = require('../utils/permissions');
 
 const commandData = new SlashCommandBuilder()
   .setName('feedback')
@@ -15,7 +16,7 @@ const commandData = new SlashCommandBuilder()
           .setRequired(false))
       .addStringOption(opt =>
         opt.setName('visibility')
-          .setDescription('Who can see the response')
+          .setDescription('Only you can see report details. Public replies show aggregate statistics.')
           .setRequired(false)
           .addChoices(
             { name: 'Only me', value: 'ephemeral' },
@@ -26,7 +27,7 @@ const commandData = new SlashCommandBuilder()
       .setDescription('Dashboard overview of feedback pipeline health')
       .addStringOption(opt =>
         opt.setName('visibility')
-          .setDescription('Who can see the response')
+          .setDescription('Only you can see report details. Public replies show aggregate statistics.')
           .setRequired(false)
           .addChoices(
             { name: 'Only me', value: 'ephemeral' },
@@ -90,18 +91,17 @@ Be extremely detailed and specific. Engineers reading this should be able to sta
 
 async function execute(interaction) {
   const sub = interaction.options.getSubcommand();
+  if (sub === 'analyze' && !canManageMessages(interaction)) return denyStaffAction(interaction);
+
+  const isPublic = interaction.options.getString('visibility') === 'public';
+  await interaction.deferReply(isPublic ? {} : { flags: MessageFlags.Ephemeral });
   if (sub === 'analyze') return handleAnalyze(interaction);
   if (sub === 'status') return handleStatus(interaction);
-  return interaction.reply({ content: 'Unknown subcommand.', ephemeral: true });
+  return interaction.editReply('Unknown subcommand.');
 }
 
 async function handleAnalyze(interaction) {
   const limit = interaction.options.getInteger('limit') || 20;
-  const visibility = interaction.options.getString('visibility') || 'ephemeral';
-  const ephemeral = visibility === 'ephemeral';
-
-  await interaction.deferReply({ ephemeral });
-
   const guild = interaction.guild;
 
   // Read from enriched Firestore data instead of raw forum scraping
@@ -155,7 +155,7 @@ async function handleAnalyze(interaction) {
     await postToTriage(triageChannel, analysis, { name: 'feedback' }, feedbackData.length, interaction.user.username, savedIssueIds);
   }
 
-  await sendAnalysisReply(interaction, analysis, { name: 'feedback' }, feedbackData.length, !!triageChannel, savedIssueIds.filter(Boolean).length);
+  await sendAnalysisReply(interaction, analysis, { name: 'feedback' }, feedbackData.length, triageChannel, savedIssueIds.filter(Boolean).length);
 }
 
 function buildEnrichedText(issue) {
@@ -171,11 +171,6 @@ function buildEnrichedText(issue) {
 }
 
 async function handleStatus(interaction) {
-  const visibility = interaction.options.getString('visibility') || 'ephemeral';
-  const ephemeral = visibility === 'ephemeral';
-
-  await interaction.deferReply({ ephemeral });
-
   const issues = await firestore.getForumIssues();
 
   // Calculate stats
@@ -229,7 +224,7 @@ async function handleStatus(interaction) {
     )
     .setTimestamp();
 
-  if (oldestAwaiting) {
+  if (oldestAwaiting && interaction.ephemeral && canManageMessages(interaction)) {
     const created = oldestAwaiting.createdAt?.toDate?.() || new Date(oldestAwaiting.createdAt);
     const timestamp = Math.floor(created.getTime() / 1000);
     embed.addFields({
@@ -401,18 +396,22 @@ async function postToTriage(triageChannel, analysis, sourceChannel, threadCount,
   await triageChannel.send({ embeds: [footerEmbed] });
 }
 
-async function sendAnalysisReply(interaction, analysis, channel, threadCount, postedToTriage, savedCount = 0) {
+async function sendAnalysisReply(interaction, analysis, channel, threadCount, triageChannel, savedCount = 0) {
   const SENTIMENT_EMOJI = { positive: '😊', mixed: '😐', negative: '😟' };
+  const sentiment = Object.hasOwn(SENTIMENT_EMOJI, analysis.sentiment) ? analysis.sentiment : 'mixed';
 
   const embed = new EmbedBuilder()
     .setTitle(`📊 Feedback Analysis — #${channel.name}`)
     .setColor(0x5865f2)
-    .setDescription(analysis.summary || 'No summary available.')
     .addFields(
       { name: 'Posts Analyzed', value: `${threadCount}`, inline: true },
       { name: 'Themes Found', value: `${analysis.themes?.length || 0}`, inline: true },
-      { name: 'Sentiment', value: `${SENTIMENT_EMOJI[analysis.sentiment] || '😐'} ${analysis.sentiment || 'mixed'}`, inline: true },
+      { name: 'Sentiment', value: `${SENTIMENT_EMOJI[sentiment]} ${sentiment}`, inline: true },
     );
+
+  // The generated analysis may quote reports, so public replies only show counts and sentiment.
+  if (!interaction.ephemeral) return interaction.editReply({ embeds: [embed] });
+  embed.setDescription(analysis.summary || 'No summary available.');
 
   if (analysis.top_requests?.length > 0) {
     embed.addFields({
@@ -428,10 +427,10 @@ async function sendAnalysisReply(interaction, analysis, channel, threadCount, po
     });
   }
 
-  if (postedToTriage) {
-    embed.setFooter({ text: `Detailed report posted to #eng-triage | ${savedCount} themes saved to dashboard` });
+  if (triageChannel) {
+    embed.setFooter({ text: `Detailed report posted to #${triageChannel.name} | ${savedCount} themes saved to dashboard` });
   } else {
-    embed.setFooter({ text: 'Warning: eng-triage channel not found — report not posted' });
+    embed.setFooter({ text: 'Private triage channel unavailable. The report was not posted.' });
   }
 
   await interaction.editReply({ embeds: [embed] });

@@ -1,6 +1,9 @@
 const { ActionRowBuilder, ButtonBuilder, EmbedBuilder, MessageFlags } = require('discord.js');
 const firestore = require('./firestore');
 const { fetchChannelMessages } = require('../utils/channelMessages');
+const { canManageMessages, denyStaffAction } = require('../utils/permissions');
+const { safeInteractionReply } = require('../utils/safeInteractionReply');
+const { isTriageChannel } = require('./triage');
 const { evaluateContext, buildConversationHistory } = require('./contextEvaluator');
 const pipeline = require('./pipeline');
 
@@ -32,6 +35,10 @@ async function gatherContext(interaction, issueId) {
 async function handleTriageButton(interaction) {
   const match = /^(triage|fb)_([a-z]+)_(.+)$/.exec(interaction.customId);
   if (!match) return;
+  if (!canManageMessages(interaction)) return denyStaffAction(interaction);
+  if (!isTriageChannel(interaction.guild, interaction.channelId)) {
+    return safeInteractionReply(interaction, 'Use these controls in a configured private triage channel.');
+  }
   const [, prefix, action, id] = match;
   const persisted = prefix === 'triage';
   const { message, user } = interaction;
@@ -88,26 +95,38 @@ async function handleDuplicateButton(interaction) {
 
 async function applyDuplicateDecision(interaction) {
   const { customId, message } = interaction;
-  const embed = EmbedBuilder.from(message.embeds[0]);
-  if (customId.startsWith('dupe_confirm_')) {
+  const match = /^dupe_(confirm|new)_(.+)$/.exec(customId);
+  if (!match) return;
+  const confirm = match[1] === 'confirm';
+  const moderator = canManageMessages(interaction);
+
+  await interaction.deferUpdate();
+  let original;
+  if (!moderator || !confirm) {
+    // Legacy confirm buttons also included an issue ID, which could contain underscores.
+    const messageId = message.reference?.messageId || match[2].split('_').at(-1);
+    original = await message.channel.messages.fetch(messageId).catch(() => null);
+    if (!original) {
+      return interaction.followUp({ content: 'Could not find the original report. Please submit it again.', flags: MessageFlags.Ephemeral });
+    }
+    if (!moderator && (!original.author?.id || original.author.id !== interaction.user.id)) {
+      return interaction.followUp({ content: 'Only the original reporter or a moderator can decide this.', flags: MessageFlags.Ephemeral });
+    }
+  }
+
+  // Legacy prompts could include details of the matching report. Do not republish them.
+  const embed = new EmbedBuilder();
+  if (confirm) {
     embed.setColor(0x2ecc71)
       .setTitle('✅ Duplicate Confirmed')
       .setDescription('Thanks! Your report has been added as additional context to the existing issue.');
-    return interaction.update({ embeds: [embed], components: [] });
+  } else {
+    const text = original.content.replace(/<@!?\d+>/g, '').trim();
+    const issueId = await pipeline.processIssueForced(original, text);
+    embed.setColor(0x3498db)
+      .setTitle(issueId ? '🆕 New Issue Created' : 'Issue Already Filed')
+      .setDescription(issueId ? 'Your report was saved as a separate issue.' : 'This message has already been filed.');
   }
-  if (!customId.startsWith('dupe_new_')) return;
-
-  await interaction.deferUpdate();
-  const messageId = message.reference?.messageId || customId.slice('dupe_new_'.length);
-  const original = await message.channel.messages.fetch(messageId).catch(() => null);
-  if (!original) {
-    return interaction.followUp({ content: 'Could not find the original report. Please submit it again.', flags: MessageFlags.Ephemeral });
-  }
-  const text = original.content.replace(/<@!?\d+>/g, '').trim();
-  const issueId = await pipeline.processIssueForced(original, text);
-  embed.setColor(0x3498db)
-    .setTitle(issueId ? '🆕 New Issue Created' : 'Issue Already Filed')
-    .setDescription(issueId ? 'Your report was saved as a separate issue.' : 'This message has already been filed.');
   await interaction.editReply({ embeds: [embed], components: [] });
 }
 

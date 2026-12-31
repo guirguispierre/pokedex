@@ -53,7 +53,7 @@ function fallbackTags(title, description) {
 }
 
 // The migration supplies its own model, so it never needs the bot's runtime config.
-async function generateRecipeTags({ title, description, url, source }, {
+async function generateRecipeTags({ title, description, source }, {
   model,
   appTitle = 'Pokedex Recipe Tagger',
 } = {}) {
@@ -64,7 +64,6 @@ async function generateRecipeTags({ title, description, url, source }, {
   const userContent = [
     `Title: ${title || 'unknown'}`,
     `Description: ${description || 'none'}`,
-    `URL: ${url || 'none'}`,
     `Source: ${source || 'unknown'}`,
   ].join('\n');
 

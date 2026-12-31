@@ -1,9 +1,6 @@
-const { SlashCommandBuilder, EmbedBuilder, PermissionFlagsBits } = require('discord.js');
+const { SlashCommandBuilder, EmbedBuilder, PermissionFlagsBits, MessageFlags } = require('discord.js');
 const admin = require('firebase-admin');
-
-function getDb() {
-  return admin.firestore();
-}
+const { isCommunityRole } = require('../utils/communityRoles');
 
 module.exports = {
   requiresFirebase: true,
@@ -30,11 +27,10 @@ module.exports = {
     ),
 
   async execute(interaction) {
-    // Check if user has ManageRoles permission
-    if (!interaction.member.permissions.has(PermissionFlagsBits.ManageRoles)) {
+    if (!interaction.guild || !interaction.member?.permissions?.has(PermissionFlagsBits.ManageRoles)) {
       return interaction.reply({
         content: 'You need the **Manage Roles** permission to use this command.',
-        ephemeral: true,
+        flags: MessageFlags.Ephemeral,
       });
     }
 
@@ -47,7 +43,7 @@ module.exports = {
 };
 
 async function handleSetup(interaction) {
-  await interaction.deferReply();
+  await interaction.deferReply({ flags: MessageFlags.Ephemeral });
 
   const title = interaction.options.getString('title');
   const rolesString = interaction.options.getString('roles');
@@ -58,6 +54,8 @@ async function handleSetup(interaction) {
   const fields = [];
 
   try {
+    const { guild, member, user } = interaction;
+    const roles = await guild.roles.fetch();
     for (const pair of rolePairs) {
       const separator = pair.lastIndexOf(':');
       const emoji = pair.slice(0, separator).trim();
@@ -71,11 +69,17 @@ async function handleSetup(interaction) {
 
       const roleId = roleMention.replace(/[<@&>]/g, '');
       const role = /^\d+$/.test(roleId)
-        ? await interaction.guild.roles.fetch(roleId).catch(() => null)
-        : interaction.guild.roles.cache.find(r => r.name === roleId);
+        ? roles.get(roleId)
+        : roles.find(r => r.name === roleId);
       if (!role) {
         return interaction.editReply({
           content: `Role "${roleMention}" not found. Make sure it exists in this server.`,
+        });
+      }
+      if (!isCommunityRole(guild, role)
+          || (user.id !== guild.ownerId && member.roles.highest.comparePositionTo(role) <= 0)) {
+        return interaction.editReply({
+          content: 'Choose an unmanaged community role below the bot and your highest role. Staff permissions are not allowed.',
         });
       }
 
@@ -112,8 +116,7 @@ async function handleSetup(interaction) {
     }
 
     // Store in Firestore
-    const db = getDb();
-    await db.collection('reaction_roles').doc(message.id).set({
+    await admin.firestore().collection('reaction_roles').doc(message.id).set({
       messageId: message.id,
       channelId: interaction.channelId,
       guildId: interaction.guildId,
@@ -124,7 +127,6 @@ async function handleSetup(interaction) {
 
     return interaction.editReply({
       content: `Reaction role message created! Message ID: ${message.id}`,
-      ephemeral: true,
     });
   } catch (error) {
     console.error('Error in reactionrole setup:', error);
@@ -138,15 +140,15 @@ async function changeReactionRole(reaction, user, action) {
   const { message, emoji } = reaction;
   if (user.bot || !message.guild) return;
 
-  const doc = await getDb().collection('reaction_roles').doc(message.id).get();
-  const roleId = doc.data()?.roles?.[emoji.toString()];
-  if (!roleId) return;
+  const doc = await admin.firestore().collection('reaction_roles').doc(message.id).get();
+  const menu = doc.data();
+  if (menu?.guildId !== message.guild.id || menu.channelId !== message.channelId) return;
+  const roleId = menu.roles?.[emoji.toString()];
+  if (typeof roleId !== 'string' || !roleId) return;
 
-  const role = await message.guild.roles.fetch(roleId);
-  if (!role) {
-    console.warn(`Role ${roleId} not found for reaction role ${message.id}`);
-    return;
-  }
+  // A menu can outlive a role's original permissions or position.
+  const role = await message.guild.roles.fetch(roleId, { force: true });
+  if (!isCommunityRole(message.guild, role)) return;
   const member = await message.guild.members.fetch(user.id);
   await member.roles[action](role);
 }

@@ -73,12 +73,12 @@ async function handleCheck(interaction) {
 
   const { store, fetcher } = getDeps();
   const poller = createPoller({
-    client: interaction.client,
+    guild: interaction.guild,
     fetcher, store, config,
   });
 
   try {
-    let raw = await poller.runTickForGuild(interaction.guildId);
+    let raw = await poller.runTick();
     if (!raw) raw = await poller.fetchOnce();
     const snap = normalize(raw);
     const apiUrl = config.getConfig('status_api_url') || 'https://status.poke.com/api/v2/summary.json';
@@ -175,10 +175,10 @@ async function handleSetup(interaction) {
   });
 
   const poller = createPoller({
-    client: interaction.client, fetcher, store, config,
+    guild: interaction.guild, fetcher, store, config,
   });
   try {
-    await poller.runTickForGuild(interaction.guildId);
+    await poller.runTick();
   } catch (err) {
     console.warn('[status] initial tick failed:', err?.message);
   }
@@ -198,7 +198,7 @@ async function handleDisable(interaction) {
 
   if (existing.pinnedMessageId && existing.channelId) {
     try {
-      const ch = await interaction.client.channels.fetch(existing.channelId);
+      const ch = await interaction.guild.channels.fetch(existing.channelId);
       const msg = await ch.messages.fetch(existing.pinnedMessageId);
       await msg.unpin().catch(() => {});
     } catch (err) {

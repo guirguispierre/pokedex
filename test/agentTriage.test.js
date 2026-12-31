@@ -1,7 +1,7 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const { triageIssue } = require('../src/services/agentTriage');
-const { fakeFirestore } = require('./helpers/mocks');
+const { reportContext } = require('./helpers/reportContext');
 
 function fakeOpenRouter(sequence) {
   let i = 0;
@@ -33,7 +33,7 @@ test('returns classification when model emits final JSON immediately', async () 
   const out = await triageIssue({
     text: 'Gmail labels broken',
     images: [],
-    ctx: { firestore: fakeFirestore(), channelId: 'c1', reporterId: 'u1' },
+    ctx: reportContext(),
     openrouter: or,
   });
 
@@ -63,21 +63,21 @@ test('executes one tool call then receives final JSON', async () => {
         summary: 'Gmail issue',
         reasoning: 'Found 1 similar',
         follow_up: null,
-        evidence: { screenshot_text: null, related_issues: ['issue_1'], active_incident: null },
+        evidence: { screenshot_text: null, related_issues: ['issue_1', 'unverified'], active_incident: null },
         capability_gap: null,
       }),
       tool_calls: [],
     },
   ]);
 
-  const firestore = fakeFirestore({
+  const ctx = reportContext({
     issues: [{ id: 'issue_1', summary: 'Gmail labels broken', text: 'labels not applying', status: 'open' }],
   });
 
   const out = await triageIssue({
     text: 'my gmail broke',
     images: [],
-    ctx: { firestore, channelId: 'c1', reporterId: 'u1' },
+    ctx,
     openrouter: or,
   });
 
@@ -114,7 +114,7 @@ test('parallel tool calls are appended as ONE assistant message + N tool message
   await triageIssue({
     text: 'parallel test',
     images: [],
-    ctx: { firestore: fakeFirestore(), channelId: 'c1', reporterId: 'u1' },
+    ctx: reportContext(),
     openrouter: or,
   });
 
@@ -137,7 +137,7 @@ test('tool result content reaches the next call as a stringified payload', async
   const sequence = [
     {
       content: null,
-      tool_calls: [{ id: 'cx', type: 'function', function: { name: 'search_issues', arguments: '{"query":"x"}' } }],
+      tool_calls: [{ id: 'cx', type: 'function', function: { name: 'search_issues', arguments: '{"query":"gmail"}' } }],
     },
     {
       content: JSON.stringify({
@@ -152,18 +152,13 @@ test('tool result content reaches the next call as a stringified payload', async
   const or = {
     callWithTools: async (args) => { calls.push(args); return sequence[calls.length - 1]; },
   };
-  const firestore = fakeFirestore({
+  const ctx = reportContext({
     issues: [{ id: 'iLeak', summary: 'gmail leaks', text: 'gmail labels broken', status: 'open' }],
   });
-  // Add the missing method that searchIssues actually calls
-  firestore.searchOpenIssuesForAgent = async () => [
-    { id: 'iLeak', summary: 'gmail leaks', text: 'gmail labels broken', status: 'open' },
-  ];
-
   await triageIssue({
     text: 'gmail problem',
     images: [],
-    ctx: { firestore, channelId: 'c1', reporterId: 'u1' },
+    ctx,
     openrouter: or,
   });
 
@@ -193,7 +188,7 @@ test('parentMessage shapes the user content with parent context', async () => {
   await triageIssue({
     text: 'did you see this?',
     images: [],
-    ctx: { firestore: fakeFirestore(), channelId: 'c1', reporterId: 'u_replier' },
+    ctx: reportContext({ reporterId: 'u_replier' }),
     openrouter: or,
     parentMessage: {
       content: 'Gmail integration broken all morning',
@@ -209,4 +204,12 @@ test('parentMessage shapes the user content with parent context', async () => {
   assert.match(userMsg.content, /Gmail integration broken/);
   assert.match(userMsg.content, /bob/);
   assert.match(userMsg.content, /did you see this\?/);
+});
+
+test('ignores related IDs that were never returned by a scoped tool call', async () => {
+  const openrouter = fakeOpenRouter([{ content: JSON.stringify({
+    summary: 'sync issue', mentionType: 'followup_on_existing', evidence: { related_issues: ['unknown'] },
+  }) }]);
+  const result = await triageIssue({ text: 'sync', openrouter, ctx: reportContext() });
+  assert.equal(result.evidence.related_issues, null);
 });

@@ -15,11 +15,6 @@ function createStore(db, { collectionName = 'status_config' } = {}) {
     );
   }
 
-  async function listEnabled() {
-    const snap = await col().where('enabled', '==', true).get();
-    return snap.docs.map(d => ({ id: d.id, ...d.data() }));
-  }
-
   async function disable(guildId) {
     await col().doc(guildId).update({ enabled: false, updatedAt: now() });
   }
@@ -28,7 +23,7 @@ function createStore(db, { collectionName = 'status_config' } = {}) {
     await col().doc(guildId).update({ pinnedMessageId: null, updatedAt: now() });
   }
 
-  return { get, save, listEnabled, disable, clearPinnedMessageId };
+  return { get, save, disable, clearPinnedMessageId };
 }
 
 module.exports = { createStore };

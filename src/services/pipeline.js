@@ -21,7 +21,7 @@ async function handleMentionType(message, text, classification) {
   if (classification.mentionType === 'question_to_bot') {
     await message.reply({
       content: "I do bug triage for poke.com — if you have a bug or suggestion, describe it and I'll log it. Try `/help` for commands.",
-      allowedMentions: { repliedUser: false },
+      allowedMentions: { parse: [], repliedUser: false },
     });
     return true;
   }
@@ -31,8 +31,8 @@ async function handleMentionType(message, text, classification) {
   const linked = await appendToExisting(relatedId, `[From mention by ${message.author.username}]: ${text}`);
   if (!linked) return false;
   await message.reply({
-    content: `Linked to existing issue \`${relatedId}\`. Adding your note as context.`,
-    allowedMentions: { repliedUser: false },
+    content: 'I linked your note to an existing issue.',
+    allowedMentions: { parse: [], repliedUser: false },
   });
   return true;
 }
@@ -47,17 +47,18 @@ async function processIssue(message, text, opts = {}) {
     reporterName: message.author.username,
   };
   const attachments = collectAttachments(message.attachments);
-  const classification = await classifyReport(text, attachments, { ...context, guild: message.guild }, opts);
+  const report = { ...context, guild: message.guild, channel: message.channel, messageId: message.id };
+  const classification = await classifyReport(text, attachments, report, opts);
 
   if (!opts.force) {
     if (opts.trigger === 'mention' && await handleMentionType(message, text, classification)) return null;
-    const match = await findMatchingIssue(classification, text);
+    const match = await findMatchingIssue(classification, text, report);
     if (match) {
       const linked = await appendToExisting(
         match.issue.id, `[Duplicate report by ${message.author.username}]: ${message.content}`,
       );
       if (linked) {
-        await handleDuplicate(message, classification, match);
+        await handleDuplicate(message, match.score);
         return null;
       }
     }
@@ -130,29 +131,18 @@ async function acknowledgeIssue(message, classification, issueId) {
   }
 }
 
-async function handleDuplicate(message, classification, match) {
-  const existingIssue = match.issue;
-  const similarity = Math.round(match.score * 100);
-
-  // Build duplicate notification embed
+async function handleDuplicate(message, score) {
+  // Keep internal issue IDs, summaries and reporter details out of public replies and button IDs.
   const embed = new EmbedBuilder()
     .setTitle('🔁 Possible Duplicate Detected')
     .setColor(0xffa500)
-    .setDescription('This looks similar to an existing issue.')
-    .addFields(
-      { name: 'Your Report', value: classification.summary.slice(0, 1024), inline: false },
-      { name: 'Existing Issue', value: (existingIssue.summary || 'No summary').slice(0, 1024), inline: false },
-      { name: 'Match Confidence', value: `${similarity}%`, inline: true },
-      { name: 'Status', value: existingIssue.status || 'open', inline: true },
-      { name: 'Priority', value: existingIssue.priority || 'unknown', inline: true },
-    )
-    .setFooter({ text: `Existing Issue ID: ${existingIssue.id}` })
+    .setDescription('This looks similar to an existing issue. You can still file a separate report.')
+    .addFields({ name: 'Match Confidence', value: `${Math.round(score * 100)}%`, inline: true })
     .setTimestamp();
 
-  // Add buttons so the user can override if it's NOT a duplicate
   const row = new ActionRowBuilder().addComponents(
     new ButtonBuilder()
-      .setCustomId(`dupe_confirm_${existingIssue.id}_${message.id}`)
+      .setCustomId(`dupe_confirm_${message.id}`)
       .setLabel('Yes, same issue')
       .setEmoji('✅')
       .setStyle(ButtonStyle.Success),
@@ -163,7 +153,7 @@ async function handleDuplicate(message, classification, match) {
       .setStyle(ButtonStyle.Primary),
   );
 
-  await message.reply({ embeds: [embed], components: [row] });
+  await message.reply({ embeds: [embed], components: [row], allowedMentions: { parse: [], repliedUser: false } });
 }
 
 module.exports = { processIssue, processIssueForced };

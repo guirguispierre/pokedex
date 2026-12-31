@@ -1,6 +1,7 @@
 const { test, mock, after } = require('node:test');
 const assert = require('node:assert/strict');
-const { ChannelType } = require('discord.js');
+const { ChannelType, MessageFlags, PermissionFlagsBits, PermissionsBitField } = require('discord.js');
+const { reportContext } = require('./helpers/reportContext');
 const firestore = require('../src/services/firestore');
 const { fakeChannel, fakeFirestore, fakeMessage } = require('./helpers/mocks');
 
@@ -33,8 +34,9 @@ function setup(t, action, issues = []) {
     content: 'Same on iOS.', createdAt: new Date(2000),
   });
   const bot = fakeMessage({ id: 'bot', content: 'Bot notice', isBot: true, createdAt: new Date(3000) });
+  const { guild, channel } = reportContext({ channelId: 'thread', guildId: 'guild', messages: [bot, reply, starter] });
   const thread = {
-    ...fakeChannel({ id: 'thread', name: 'Calendar', messages: [bot, reply, starter] }),
+    ...channel, type: ChannelType.PublicThread, name: 'Calendar',
     isThread: () => true, parentId: 'forum', ownerId: 'op', appliedTags: ['tag'],
     fetchStarterMessage: async () => starter,
     send: t.mock.fn(),
@@ -46,7 +48,8 @@ function setup(t, action, issues = []) {
   };
   const replies = [];
   const interaction = {
-    channel: thread, guild: { id: 'guild' }, user: { id: 'mod', username: 'Moderator' },
+    memberPermissions: new PermissionsBitField(PermissionFlagsBits.ManageMessages),
+    channel: thread, guild, user: { id: 'mod', username: 'Moderator' },
     options: {
       getSubcommand: () => action, getChannel: () => thread.parent,
       getString: () => 'target', getBoolean: () => false, getInteger: () => 50,
@@ -99,12 +102,16 @@ function mockImport(t, target) {
 }
 
 test('automatic duplicate merge preserves replies separately from a long starter', async t => {
-  const target = { ...classification, id: 'target' };
+  const target = {
+    ...classification, id: 'target', status: 'open', source: 'forum',
+    guildId: 'guild', channelId: 'forum', threadId: 'sibling',
+  };
   const { interaction, starter, save } = setup(t, 'run', [target]);
   const imported = mockImport(t, target);
   starter.content = 'x'.repeat(2000);
   await execute(interaction);
 
+  assert.deepEqual(interaction.deferReply.mock.calls[0].arguments, [{ flags: MessageFlags.Ephemeral }]);
   assert.equal(save.mock.callCount(), 0);
   const [id, { entries }] = imported.mock.calls[0].arguments;
   assert.equal(id, 'target');

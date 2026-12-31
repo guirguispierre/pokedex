@@ -1,6 +1,7 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const admin = require('firebase-admin');
+const { MessageFlags, PermissionFlagsBits, PermissionsBitField } = require('discord.js');
 const { mergeIssues } = require('../src/services/mergeIssues');
 
 function fakeDb(records, failOn) {
@@ -83,10 +84,12 @@ test('reorganize checks current status, transfers thread ownership, and counts o
     { canonical, duplicates, reason: 'same' },
   ]);
   const editReply = t.mock.fn();
+  const deferReply = t.mock.fn();
   await require('../src/commands/feedbacktriage').execute({
     user: params.user, guildId: params.guildId, options: { getSubcommand: () => 'reorganize' },
-    deferReply: async () => {}, editReply,
+    memberPermissions: new PermissionsBitField(PermissionFlagsBits.ManageMessages), deferReply, editReply,
   });
+  assert.deepEqual(deferReply.mock.calls[0].arguments, [{ flags: MessageFlags.Ephemeral }]);
   assert.equal(db.issues.get('a').threadId, 'new');
   assert.equal(db.issues.get('a').mergeHistory[0].sourceIssueId, 'b');
   assert.equal(db.issues.get('b').threadId, null);

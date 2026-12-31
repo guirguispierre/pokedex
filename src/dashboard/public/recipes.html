@@ -4,8 +4,6 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Pokedex — Community Recipes</title>
-  <link rel="preconnect" href="https://fonts.googleapis.com">
-  <link href="https://fonts.googleapis.com/css2?family=Outfit:wght@300;400;500;600;700&family=Fira+Code:wght@400;500&display=swap" rel="stylesheet">
   <style>
     :root {
       --gold: #f0c840;
@@ -33,7 +31,7 @@
     html { scroll-behavior: smooth; }
 
     body {
-      font-family: 'Outfit', sans-serif;
+      font-family: system-ui, sans-serif;
       background: var(--bg);
       color: var(--text);
       min-height: 100vh;
@@ -109,20 +107,6 @@
       margin-top: 0.25rem;
     }
 
-    .header-right {
-      display: flex;
-      align-items: center;
-      gap: 0.75rem;
-    }
-
-    .back-link {
-      color: var(--text-dim);
-      text-decoration: none;
-      font-size: 0.9rem;
-      transition: color 0.2s;
-    }
-    .back-link:hover { color: var(--gold); }
-
     /* === STATS BAR === */
     .stats-bar {
       display: flex;
@@ -168,7 +152,7 @@
       border-radius: var(--radius-sm);
       background: var(--glass);
       color: var(--text);
-      font-family: 'Outfit', sans-serif;
+      font-family: system-ui, sans-serif;
       font-size: 0.95rem;
       outline: none;
       transition: border-color 0.2s;
@@ -267,11 +251,6 @@
       color: var(--text-dim);
     }
 
-    .recipe-card .author {
-      font-size: 0.8rem;
-      color: var(--text-muted);
-    }
-
     .recipe-card .tags {
       display: flex;
       gap: 0.35rem;
@@ -293,7 +272,7 @@
     }
 
     .recipe-card .refer-code code {
-      font-family: 'Fira Code', monospace;
+      font-family: ui-monospace, monospace;
       font-size: 0.78rem;
       padding: 0.2rem 0.5rem;
       border-radius: 4px;
@@ -375,9 +354,6 @@
         <h1>Community Recipes</h1>
         <div class="subtitle">Shared by the community in #show-and-tell</div>
       </div>
-      <div class="header-right">
-        <a href="/" class="back-link">&larr; Issue Dashboard</a>
-      </div>
     </div>
 
     <div class="stats-bar" id="stats">
@@ -424,6 +400,7 @@
       try {
         const data = await fetchJson('/api/recipes?limit=500');
         allRecipes = data.recipes;
+        document.getElementById('stat-contributors').textContent = data.contributorCount;
         buildFilters();
         renderRecipes();
         search.addEventListener('input', renderRecipes);
@@ -439,15 +416,12 @@
     function buildFilters() {
       const tags = new Map();
       const sources = new Map();
-      const contributors = new Set();
       for (const recipe of allRecipes) {
         if (recipe.source) sources.set(recipe.source, (sources.get(recipe.source) || 0) + 1);
         for (const tag of new Set(recipe.tags || [])) tags.set(tag, (tags.get(tag) || 0) + 1);
-        for (const user of recipe.sharedBy || []) contributors.add(user.id || user.name);
       }
       document.getElementById('stat-total').textContent = allRecipes.length;
       document.getElementById('stat-sources').textContent = sources.size;
-      document.getElementById('stat-contributors').textContent = contributors.size;
       document.getElementById('stat-tags').textContent = tags.size;
 
       const container = document.getElementById('tag-filters');
@@ -504,7 +478,6 @@
       const desc = r.description ? escapeHtml(r.description.slice(0, 150)) : '';
       const source = r.source ? `<span class="source-badge">${escapeHtml(r.source)}</span>` : '';
       const shares = r.shareCount > 1 ? `<span class="shares"><strong>${r.shareCount}</strong> shares</span>` : '';
-      const author = (r.sharedBy && r.sharedBy[0]) ? `<span class="author">by ${escapeHtml(r.sharedBy[0].name)}</span>` : '';
       const code = r.referCode ? `<span class="refer-code"><code>${escapeHtml(r.referCode)}</code></span>` : '';
       const tags = (r.tags || []).slice(0, 4).map(t => `<span class="tag">${escapeHtml(t)}</span>`).join('');
       const tagsHtml = tags ? `<div class="tags">${tags}</div>` : '';
@@ -516,7 +489,7 @@
           ${code ? `<div class="refer-code-line">${code}</div>` : ''}
           ${desc ? `<div class="description">${desc}</div>` : ''}
           <div class="meta">
-            ${source}${shares}${author}
+            ${source}${shares}
           </div>
           ${tagsHtml}
         </a>`;

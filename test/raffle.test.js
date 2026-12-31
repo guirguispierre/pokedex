@@ -5,6 +5,7 @@ const firestore = require('../src/services/firestore');
 const {
   createRaffle,
   execute,
+  resumeActiveRaffles,
   raffles,
   joinRaffle,
   leaveRaffle,
@@ -243,7 +244,7 @@ function raffleCommand(t, action) {
     guildId: raffle.guildId,
     deferReply: t.mock.fn(),
     editReply: payload => replies.push(payload),
-    client: { channels: { fetch: async () => ({ messages: { fetch } }) } },
+    guild: { id: raffle.guildId, channels: { fetch: async () => ({ messages: { fetch } }) } },
   };
   return { raffle, interaction, message, fetch, save, replies };
 }
@@ -306,4 +307,14 @@ test('cancel checks guild, releases a failed fetch and never announces a winner'
   assert.equal(save.mock.callCount(), 1);
   assert.equal(message.channel.send.mock.callCount(), 0);
   assert.deepEqual(replies[2], buildRaffleReplyPayload('Canceled **Prize**.'));
+});
+
+test('raffle startup skips active records from another server', async t => {
+  t.mock.method(firestore, 'listActiveRaffles', async () => [
+    { guildId: 'other', messageId: 'elsewhere', channelId: 'c', endsAt: Date.now() + 60000 },
+  ]);
+  const guild = { id: 'home', channels: { fetch: t.mock.fn() } };
+  await resumeActiveRaffles(guild);
+  assert.equal(guild.channels.fetch.mock.callCount(), 0);
+  assert.equal(raffles.has('elsewhere'), false);
 });

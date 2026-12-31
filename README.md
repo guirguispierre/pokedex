@@ -4,7 +4,7 @@ A multipurpose Discord bot built around AI-powered issue triage, with moderation
 
 Built with discord.js 14, Express 5, Firebase/Firestore, and [OpenRouter](https://openrouter.ai) for AI classification. CommonJS, Node.js 22.
 
-For config-var-only worker hosting, see [Heroku worker setup](docs/heroku.md).
+Run one worker per Discord server with its own Firestore database. Read [Public server setup](#public-server-setup) and the [reporting policy](SECURITY.md) before inviting the bot. See [Heroku worker setup](docs/heroku.md) for worker hosting.
 
 ## Features
 
@@ -40,8 +40,9 @@ For config-var-only worker hosting, see [Heroku worker setup](docs/heroku.md).
 
 ### Dashboard
 - Express REST API at `/api/issues`, `/api/stats`, and `/api/recipes`
-- Auth via `X-API-Key` header (constant-time compare) with a localhost bypass for development
-- Rate limited to 60 req/min per IP
+- Only `/api/recipes` is public. It returns reviewed recipe fields and aggregate counts.
+- Issue and stats routes require a loopback connection. Set `DASHBOARD_API_KEY` and send the `X-API-Key` header. Keyless access is for local development only.
+- Rate limited to 60 requests per minute per connecting IP. A local proxy shares that quota.
 - Static frontend in `src/dashboard/public/` (`index.html`, `recipes.html`)
 
 ### Configuration
@@ -53,8 +54,8 @@ For config-var-only worker hosting, see [Heroku worker setup](docs/heroku.md).
 
 - Node.js 22
 - A [Discord bot application](https://discord.com/developers/applications)
-- A [Firebase project](https://console.firebase.google.com) with Firestore enabled
-- An [OpenRouter API key](https://openrouter.ai/keys)
+- For persistence, a dedicated [Firebase project](https://console.firebase.google.com) with Firestore enabled
+- For AI features, an [OpenRouter API key](https://openrouter.ai/keys)
 
 ### 1. Clone and install
 
@@ -79,7 +80,9 @@ cp .env.example .env
 | `FIREBASE_PROJECT_ID` | no | Firebase project ID; Firebase-backed persistence/features disable when omitted |
 | `FIREBASE_CLIENT_EMAIL` | no | Service account email; Firebase-backed persistence/features disable when omitted |
 | `FIREBASE_PRIVATE_KEY` | no | Private key from Firebase service account JSON; keep `\\n` escapes |
-| `DASHBOARD_API_KEY` | no | API key for dashboard endpoints; omit to allow localhost only |
+| `FIREBASE_SERVICE_ACCOUNT` | no | Complete service account JSON or its base64 encoding, instead of the three split variables |
+| `DASHBOARD_API_KEY` | no | Required for issue and stats routes on Heroku and when `NODE_ENV=production`. Set this on shared hosts |
+| `DASHBOARD_URL` | no | Base URL of a separately hosted recipe site |
 | `DASHBOARD_PORT` | no | Dashboard port (default `3000`) |
 | `POKEDEX_DISABLE_TRIAGE` | no | Set to `true` to skip posting issue embeds to the triage channel in local dev |
 
@@ -101,7 +104,7 @@ https://discord.com/api/oauth2/authorize?client_id=YOUR_APP_ID&permissions=27487
 
 ### 5. Create a triage channel
 
-Create `#eng-triage` (or set a different name via `/config set triage_channel <name>`).
+Create a private text channel called `#eng-triage` or set a different name with `/config set triage_channel <name>`. Hide it from `@everyone`, allow only trusted staff and the bot, and keep its name unique.
 
 ### 6. Run
 
@@ -109,6 +112,23 @@ Create `#eng-triage` (or set a different name via `/config set triage_channel <n
 npm start        # start the bot
 npm test         # run the Node.js test suite
 ```
+
+## Public server setup
+
+- Set `DISCORD_GUILD_ID` to the one server served by this worker. Several collections are global. Never point two servers at the same database. Keep credentials in environment variables and use synthetic data for tests.
+- Give the bot only the permissions needed for enabled features. Restrict **Manage Messages** to trusted moderators. This grants access to saved reports, search, feedback analysis, merges and staff actions. Declared command permissions are also checked at runtime, including during autocomplete. Members can privately check their own reports with `/issue mine` and see aggregate counts with `/issue status`.
+- Keep `#eng-triage`, the optional `#pokedex-testing` and `#recipe-approval` hidden from `@everyone`. Check individual role overrides too. Missing, public or ambiguous destinations are skipped. Bot reports can fall back to private engineering triage. MCP approvals use engineering triage. Keep moderation and scam review channels private as well.
+- For `/issue revive`, use a text channel accessible to the moderator and reporter. The bot needs **Create Private Threads** and **Send Messages in Threads**. Review who has **Manage Threads**.
+- Use ordinary community roles for reaction menus and cosmetic roles for colors. Review channel overrides before making a role self-assignable. Recheck role menus after changing Discord permissions.
+- Tell members which channels are monitored. Reports, referenced messages, tracked replies, screenshots, usernames and Discord IDs may be stored or sent to staff. When OpenRouter is enabled, reporting, tagging, moderation and staff analysis can send text or images to the selected model. Automatic history lookup is limited to the reporter's messages in the same publicly readable channel or thread. Exclusions do not erase data already sent.
+- Keep recipe auto-approval disabled. Review the title, description, tags and destination before publishing. Recipe imports and starboard reposts require publicly readable channels. Supported link sources are listed in [extractors.js](src/recipes/extractors.js). Share URLs lose fragments and query parameters except for YouTube playback identifiers.
+- Configure retention and deletion for Firestore, Discord and logs. The bot has no general automatic expiry for reports. Keep staff notes out of public replies, including close reasons.
+
+### Dashboard and Firestore
+
+The built-in HTTP server listens on `127.0.0.1`. To share recipes, expose only `/recipes`, `/dashboard.mjs`, and `/api/recipes` through a separate public frontend or an explicit proxy allowlist. **Never forward the whole listener.** A proxy on the same host can appear local. Keep the staff UI and all issue and statistics routes private. Enter the configured key in the staff page or send it in the `X-API-Key` header. URL keys are not accepted.
+
+The bundled [Firestore rules](firestore.rules) deny all direct client reads and writes. The worker uses the Admin SDK with its service account. Check [server access and IAM](https://firebase.google.com/docs/firestore/security/get-started) separately. Existing sites reading Firestore directly need to switch to the filtered recipe API or a separately reviewed backend before deploying these rules. A Git checkout does not change live Firebase rules.
 
 ## Commands
 
@@ -140,6 +160,7 @@ Edit `config.json` or use `/config set <key> <value>`. Firestore overrides win.
 | `categories` | `bug,feature_request,ux_issue,performance,security,suggestion,other` | Issue categories |
 | `level_announce` | `true` | Announce level-ups in chat |
 | `feedback_forum` | `feedback` | Forum channel watched by the feedback pipeline |
+| `recipe_approval_channel` | `recipe-approval` | Private channel for reviewing submitted links |
 | `autoscrape_recipes_enabled` | `false` | Auto-ingest recipes from `#show-and-tell` |
 | `autoscrape_recipes_auto_approve` | `false` | Skip manual approval for scraped recipes |
 

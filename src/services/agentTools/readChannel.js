@@ -1,37 +1,26 @@
+const { reportingChannel } = require('./reportScope');
+
 async function readChannel(args, ctx) {
-  const channelId = ctx?.channelId;
-  if (!channelId || !ctx?.guild) return [];
-
-  const requested = Number(args?.limit) || 20;
-  const limit = Math.max(1, Math.min(50, requested));
-
-  let channel;
-  try {
-    channel = ctx.guild.channels.cache.get(channelId)
-      || (await ctx.guild.channels.fetch(channelId).catch(() => null));
-  } catch {
-    return [];
-  }
-  if (!channel || typeof channel.messages?.fetch !== 'function') return [];
-
+  const channel = reportingChannel(ctx);
+  if (!channel) return [];
+  const limit = Math.max(1, Math.min(50, Math.trunc(Number(args?.limit)) || 20));
   let batch;
   try {
-    batch = await channel.messages.fetch({ limit });
+    batch = await channel.messages.fetch({ limit, ...(ctx.messageId && { before: ctx.messageId }) });
   } catch {
     return [];
   }
 
   const out = [];
-  for (const m of batch.values ? batch.values() : batch) {
-    if (m.author?.bot) continue; // Skip bot's own messages — they aren't useful as channel context
-    const attachmentsList = m.attachments
-      ? (typeof m.attachments.values === 'function' ? Array.from(m.attachments.values()) : [])
-      : [];
+  for (const message of batch.values()) {
+    if (message.channelId !== channel.id || message.author?.id !== ctx.reporterId
+        || message.author.bot || message.webhookId || message.system || message.id === ctx.messageId
+        || ctx.excludedMessageIds?.includes(message.id)) continue;
+    const attachments = message.attachments?.values() || [];
     out.push({
-      author: m.author?.username || 'unknown',
-      content: String(m.content || '').slice(0, 500),
-      createdAt: m.createdAt?.toISOString?.() || null,
-      hasImage: attachmentsList.some(a => (a.contentType || '').startsWith('image/')),
+      content: String(message.content || '').slice(0, 500),
+      createdAt: message.createdAt?.toISOString?.() || null,
+      hasImage: Array.from(attachments).some(a => a.contentType?.startsWith('image/')),
     });
   }
   return out;
@@ -41,7 +30,7 @@ const schema = {
   type: 'function',
   function: {
     name: 'read_channel_context',
-    description: 'Read the last N messages from the channel this report came from. Useful for seeing whether other users are complaining about the same thing right now.',
+    description: 'Read recent messages by this reporter in the same publicly readable channel or thread.',
     parameters: {
       type: 'object',
       properties: {

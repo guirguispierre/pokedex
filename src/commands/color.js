@@ -1,5 +1,14 @@
 const { SlashCommandBuilder, EmbedBuilder, PermissionFlagsBits } = require('discord.js');
 const colorRoles = require('../services/colorRoles');
+const { isCommunityRole } = require('../utils/communityRoles');
+
+function isColorRole(guild, role) {
+  return isCommunityRole(guild, role, { cosmetic: true });
+}
+
+function createColorRole(guild, name, color, reason) {
+  return guild.roles.create({ name, colors: { primaryColor: color }, permissions: [], mentionable: false, reason });
+}
 
 const commandData = new SlashCommandBuilder()
   .setName('color')
@@ -46,9 +55,9 @@ async function seedPalette(guild) {
       // Reuse a guild role that already matches this preset (e.g. created by a concurrent
       // seed on another shard, or a previous partial seed) instead of duplicating it.
       const wantColor = parseInt(hex.slice(1), 16);
-      let role = guild.roles.cache.find(r => r.name === name && r.color === wantColor);
+      let role = guild.roles.cache.find(r => r.name === name && r.color === wantColor && isColorRole(guild, r));
       if (!role) {
-        role = await guild.roles.create({ name, color: hex, mentionable: false, reason: 'Color role palette seed' });
+        role = await createColorRole(guild, name, hex, 'Color role palette seed');
       }
       palette[name] = { hex, roleId: role.id };
       await colorRoles.setPaletteEntry(name, hex, role.id);
@@ -62,21 +71,24 @@ async function seedPalette(guild) {
 }
 
 async function applyColor(interaction, roleId) {
-  const member = interaction.member;
-  const allIds = await colorRoles.allColorRoleIds();
-  // Strip every managed color role except the one we're about to apply.
+  const { guild, member } = interaction;
+  const clearing = interaction.options.getSubcommand() === 'clear';
+  const [allIds, roles] = await Promise.all([colorRoles.allColorRoleIds(), guild.roles.fetch()]);
+  if (!clearing && !isColorRole(guild, roles.get(roleId))) {
+    return interaction.editReply('That color role is unavailable. Ask a moderator to check the palette.');
+  }
   const toStrip = colorRoles.rolesToStrip([...member.roles.cache.keys()], allIds)
-    .filter(id => id !== roleId);
+    .filter(id => id !== roleId && isColorRole(guild, roles.get(id)));
+  if (clearing && !toStrip.length) return interaction.editReply('You have no color role to remove.');
   try {
-    // Add first, then strip — a failed add leaves the member's current color intact
-    // (no "colorless" window), and we never remove-then-fail-to-add.
-    await member.roles.add(roleId, 'Color role');
-    if (toStrip.length) await member.roles.remove(toStrip, 'Switching color role');
+    if (!clearing) await member.roles.add(roleId, 'Color role');
+    // Removing an array replaces the member's entire role list from a potentially stale cache.
+    for (const id of toStrip) await member.roles.remove(id, 'Color role');
   } catch (err) {
     console.error('color apply failed:', err.message);
     return interaction.editReply('I could not change your color. My role must be **above** the color roles, and I need **Manage Roles**.');
   }
-  return interaction.editReply('✅ Color updated!');
+  return interaction.editReply(clearing ? '✅ Color cleared.' : '✅ Color updated!');
 }
 
 async function runColor(interaction) {
@@ -113,7 +125,7 @@ async function runColor(interaction) {
     if (roleId && !interaction.guild.roles.cache.has(roleId)) roleId = null;
     if (!roleId) {
       try {
-        const role = await interaction.guild.roles.create({ name: hex, color: hex, mentionable: false, reason: 'Custom color role' });
+        const role = await createColorRole(interaction.guild, hex, hex, 'Custom color role');
         roleId = role.id;
         await colorRoles.setCustomEntry(hex, roleId);
       } catch (err) {
@@ -126,16 +138,7 @@ async function runColor(interaction) {
 
   if (sub === 'clear') {
     await interaction.deferReply({ ephemeral: true });
-    const allIds = await colorRoles.allColorRoleIds();
-    const toStrip = colorRoles.rolesToStrip([...interaction.member.roles.cache.keys()], allIds);
-    if (!toStrip.length) return interaction.editReply('You have no color role to remove.');
-    try {
-      await interaction.member.roles.remove(toStrip, 'Cleared color role');
-    } catch (err) {
-      console.error('color clear failed:', err.message);
-      return interaction.editReply('I could not remove your color role. Check my permissions.');
-    }
-    return interaction.editReply('✅ Color cleared.');
+    return applyColor(interaction);
   }
 
   // --- Admin subcommands ---
@@ -156,7 +159,7 @@ async function runColor(interaction) {
         return interaction.editReply(`A preset named **${clash}** already exists. Use \`/color remove ${clash}\` first, or pick another name.`);
       }
       try {
-        const role = await interaction.guild.roles.create({ name, color: hex, mentionable: false, reason: 'Palette color added' });
+        const role = await createColorRole(interaction.guild, name, hex, 'Palette color added');
         await colorRoles.setPaletteEntry(name, hex, role.id);
       } catch (err) {
         console.error('palette add failed:', err.message);
@@ -169,8 +172,12 @@ async function runColor(interaction) {
     const palette = await colorRoles.getPalette() || {};
     const entry = Object.entries(palette).find(([n]) => n.toLowerCase() === name.toLowerCase());
     if (!entry) return interaction.editReply(`No preset named "${name}".`);
-    const role = interaction.guild.roles.cache.get(entry[1].roleId);
-    if (role) await role.delete('Palette color removed').catch(() => {});
+    const { guild, member, user } = interaction;
+    const role = await guild.roles.fetch(entry[1].roleId, { force: true });
+    if (isColorRole(guild, role)
+        && (user.id === guild.ownerId || member.roles.highest.comparePositionTo(role) > 0)) {
+      await role.delete('Palette color removed');
+    }
     await colorRoles.deletePaletteEntry(entry[0]);
     return interaction.editReply(`✅ Removed **${entry[0]}** from the palette.`);
   }

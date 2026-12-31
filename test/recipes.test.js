@@ -2,10 +2,15 @@ const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const { ChannelType, PermissionFlagsBits } = require('discord.js');
 const { fakeMessage, fakeChannel } = require('./helpers/mocks');
+const { fakeStaffChannel, fakeStaffGuild } = require('./helpers/staffChannels');
 const firestore = require('../src/services/firestore');
 const recipes = require('../src/commands/recipes');
 const { generateRecipeTags } = require('../src/services/recipeTagger');
 const { planRetag, writeRetags } = require('../src/recipes/retag');
+
+function publicChannel(type) {
+  return { type, guild: fakeStaffGuild(), permissionsFor: () => ({ has: () => true }) };
+}
 
 function interaction({ moderator = false, user = 'u1' } = {}) {
   return {
@@ -86,7 +91,7 @@ test('thread grab credits the first author, skips bot and repeated starter, and 
   const request = {
     ...interaction({ moderator: true }),
     options: { getSubcommand: () => 'grab', getBoolean: () => true },
-    channel: { ...fakeChannel({ messages }), isThread: () => true, fetchStarterMessage: async () => messages[0] },
+    channel: { ...fakeChannel({ messages }), ...publicChannel(ChannelType.PublicThread), isThread: () => true, fetchStarterMessage: async () => messages[0] },
   };
   const first = await recipes.execute(request);
   assert.match(first.embeds[0].data.description, /52\*\* links/);
@@ -107,7 +112,7 @@ test('forum scraping skips known codes, merges forum tags, and treats existing F
     appliedTags: ['1'], name: 'Travel', fetchStarterMessage: async () => null,
   };
   const forum = {
-    id: 'forum', name: 'show-and-tell', type: ChannelType.GuildForum, availableTags: [{ id: '1', name: 'Custom' }],
+    ...publicChannel(ChannelType.GuildForum), id: 'forum', name: 'show-and-tell', availableTags: [{ id: '1', name: 'Custom' }],
     threads: { fetchActive: async () => ({ threads: [post] }), fetchArchived: async () => ({ threads: [] }) },
   };
   const result = await recipes.execute({
@@ -176,13 +181,13 @@ test('automatic scraping preserves ownership and forum tags, posting one approva
   const { handleAutoScrape } = require('../src/triggers/autoscrape');
   t.mock.method(firestore, 'getAllRecipes', async () => []);
   const save = t.mock.method(firestore, 'saveRecipe', async () => ({ id: 'new', updated: false }));
-  const approval = { name: 'recipe-approval', isTextBased: () => true, isThread: () => false, send: t.mock.fn() };
+  const approval = fakeStaffChannel({ name: 'recipe-approval', send: t.mock.fn() });
   const thread = {
+    ...publicChannel(ChannelType.PublicThread),
     id: 't1', ownerId: 'owner', name: 'Travel', parentId: 'f1', appliedTags: ['1'],
     parent: { type: ChannelType.GuildForum, name: 'show-and-tell', availableTags: [{ id: '1', name: 'Featured' }] },
     guild: {
-      id: 'g1', members: { fetch: async () => ({ user: { username: 'Poster' } }) },
-      channels: { cache: [approval] },
+      ...fakeStaffGuild({ channels: [approval] }), members: { fetch: async () => ({ user: { username: 'Poster' } }) },
     },
     join: async () => {},
     fetchStarterMessage: async () => fakeMessage({ content: 'https://poke.com/r/A https://poke.com/refer/A' }),
@@ -210,4 +215,59 @@ test('retag preview reports source-only changes without committing', async t => 
   });
   assert.match(result.content, /1 of 1 recipes would change/);
   assert.match(result.content, /→ Poke/);
+});
+
+test('links stay local during submission and only public share fields are kept', async t => {
+  const request = t.mock.method(global, 'fetch', async () => { throw new Error('Unexpected network call'); });
+  const approval = fakeStaffChannel({ name: 'recipe-approval', send: t.mock.fn() });
+  const save = t.mock.method(firestore, 'saveRecipe', async () => ({ id: 'new' }));
+  t.mock.method(firestore, 'getRecipeByUrl', async () => null);
+  const options = { getSubcommand: () => 'add', getString: key => key === 'url' ? 'https://poke.com/r/abc?ref=me#section' : null };
+  const deferReply = t.mock.fn();
+  await recipes.execute({ ...interaction(), guild: fakeStaffGuild({ channels: [approval] }), options, deferReply });
+  assert.equal(request.mock.callCount(), 0);
+  assert.equal(save.mock.calls[0].arguments[0].url, 'https://poke.com/r/abc');
+  assert.equal(save.mock.calls[0].arguments[0].status, 'pending');
+  assert.equal(deferReply.mock.calls[0].arguments[0].ephemeral, true);
+  assert.equal(approval.send.mock.callCount(), 1);
+});
+
+test('scraping accepts reviewed sources and retains YouTube video IDs', () => {
+  assert.deepEqual(recipes.extractLinks([
+    'https://discord.com/channels/a/b/c',
+    'https://example.com/private',
+    'https://youtube.com/watch?v=abc&utm_medium=social',
+    'https://poke.com/r/code?ref=abc',
+    'https://poke.com/r/code#share',
+  ].join(' ')), ['https://youtube.com/watch?v=abc', 'https://poke.com/r/code']);
+});
+
+test('a public review channel is not an approval destination', () => {
+  const channel = fakeStaffChannel({ name: 'recipe-approval', permissionsFor: () => ({ has: () => true }) });
+  assert.equal(recipes.findApprovalChannel(fakeStaffGuild({ channels: [channel] })), null);
+});
+
+test('private threads cannot be imported or reposted to the starboard', async t => {
+  const { handleStarReaction } = require('../src/commands/starboard');
+  const { handleAutoScrape } = require('../src/triggers/autoscrape');
+  t.mock.method(require('../src/config/config'), 'getConfig', () => true);
+  const load = t.mock.method(firestore, 'getAllRecipes', async () => []);
+  for (const channel of [
+    publicChannel(ChannelType.PrivateThread),
+    { ...publicChannel(ChannelType.PublicThread), permissionsFor: () => ({ has: () => false }) },
+  ]) {
+    channel.isThread = () => true;
+    channel.parent = { type: ChannelType.GuildForum, name: 'show-and-tell' };
+    channel.join = t.mock.fn();
+    const result = await recipes.execute({
+      ...interaction({ moderator: true }), channel, options: { getSubcommand: () => 'grab' },
+    });
+    assert.match(result.content, /Only public/);
+    await handleAutoScrape(channel);
+    assert.equal(channel.join.mock.callCount(), 0);
+    const fetch = t.mock.fn();
+    await handleStarReaction({ emoji: { name: '⭐' }, message: { channel, partial: true, fetch } }, { bot: false });
+    assert.equal(fetch.mock.callCount(), 0);
+  }
+  assert.equal(load.mock.callCount(), 0);
 });

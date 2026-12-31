@@ -1,5 +1,6 @@
 const { test, before } = require('node:test');
 const assert = require('node:assert/strict');
+const { fakeStaffChannel, fakeStaffGuild } = require('./helpers/staffChannels');
 const timers = require('node:timers/promises');
 const { ChannelType } = require('discord.js');
 const config = require('../src/config/config');
@@ -9,7 +10,8 @@ const triage = require('../src/services/triage');
 const { processIssue, processIssueForced } = require('../src/services/pipeline');
 const { handleForumPost } = require('../src/triggers/forum');
 const pokedexbug = require('../src/commands/pokedexbug');
-const { fakeGuild, fakeChannel, fakeMessage } = require('./helpers/mocks');
+const { reportContext } = require('./helpers/reportContext');
+const { fakeMessage } = require('./helpers/mocks');
 
 before(async () => {
   delete process.env.POKEDEX_DISABLE_TRIAGE;
@@ -22,7 +24,9 @@ const screenshot = { url: 'https://cdn.example.com/s.png', name: 's.png', conten
 
 function setup(t) {
   const message = fakeMessage({ content: 'Calendar is broken', attachments: [screenshot] });
-  message.guild = { id: 'g1' };
+  const { guild, channel } = reportContext();
+  message.guild = guild;
+  message.channel = channel;
   message.reply = t.mock.fn(async () => {});
   const classify = t.mock.method(agent, 'triageIssue', async () => classification);
   const exact = t.mock.method(firestore, 'isDuplicate', async () => false);
@@ -74,13 +78,16 @@ test('missing follow-up target falls through to filing instead of claiming an ab
 
 test('a rejected Discord notification cannot recreate a merged forum placeholder', async t => {
   const { message, issues } = setup(t);
-  const issue = { ...classification, id: 'existing', reporterId: message.author.id };
+  const issue = {
+    ...classification, id: 'existing', reporterId: message.author.id, status: 'open',
+    guildId: 'g1', channelId: 'forum', threadId: 'sibling', source: 'forum',
+  };
   issues.mock.mockImplementation(async () => [{ id: 'saved', ...classification }, issue]);
   t.mock.method(console, 'error', () => {});
   const link = t.mock.method(firestore, 'importForumContext', async () => issue);
   const update = t.mock.method(firestore, 'updateIssueFields', async () => {});
   const thread = {
-    id: 'thread', ownerId: message.author.id, guild: message.guild, name: 'calendar',
+    ...message.channel, type: ChannelType.PublicThread, id: 'thread', ownerId: message.author.id, guild: message.guild, name: 'calendar',
     parent: { name: 'feedback', type: ChannelType.GuildForum }, parentId: 'forum',
     join: async () => {}, fetchStarterMessage: async () => message,
     send: async () => { throw new Error('unavailable'); },
@@ -114,14 +121,14 @@ test('/pokedexbug honors explicit choices and only confirms delivery for posted 
 });
 
 test('numbered fallback ticket keeps its prefix, fits Discord and stores both IDs together', async t => {
-  const channel = fakeChannel({ name: 'eng-triage' });
+  const channel = fakeStaffChannel({ name: 'eng-triage' });
   const send = t.mock.method(channel, 'send', async () => ({ id: 'msg' }));
   const update = t.mock.method(firestore, 'updateIssueFields', async () => {});
   const issue = {
     number: 42, target: 'pokedex_bot', summary: 'x'.repeat(300), reasoning: 'x'.repeat(1500),
     attachments: Array(30).fill(screenshot),
   };
-  await triage.postIssueEmbed(fakeGuild({ channels: [channel] }), issue, 'ticket');
+  await triage.postIssueEmbed(fakeStaffGuild({ channels: [channel] }), issue, 'ticket');
   const embed = send.mock.calls[0].arguments[0].embeds[0].toJSON();
   assert.match(embed.title, /^#42 — \[Pokedex self → fallback\]/);
   assert.ok(embed.title.length <= 256);
@@ -148,11 +155,11 @@ test('starter message retries handle both transient errors and empty responses w
 });
 
 test('a failed metadata write is logged without retrying a delivered embed', async t => {
-  const channel = fakeChannel({ name: 'eng-triage' });
+  const channel = fakeStaffChannel({ name: 'eng-triage' });
   const send = t.mock.method(channel, 'send', async () => ({ id: 'msg' }));
   const error = t.mock.method(console, 'error', () => {});
   t.mock.method(firestore, 'updateIssueFields', async () => { throw new Error('offline'); });
-  const id = await triage.postIssueEmbed(fakeGuild({ channels: [channel] }), classification, 'ticket');
+  const id = await triage.postIssueEmbed(fakeStaffGuild({ channels: [channel] }), classification, 'ticket');
   assert.equal(id, 'msg');
   assert.equal(send.mock.callCount(), 1);
   assert.match(error.mock.calls[0].arguments[0], /ticket.*chan1\/msg/);
@@ -174,13 +181,13 @@ test('context completion, reclassification and new details are visible in one ed
   t.after(() => { delete process.env.OPENROUTER_API_KEY; });
   const request = t.mock.method(global, 'fetch', async () =>
     Response.json({ choices: [{ message: { content: JSON.stringify(classification) } }] }));
-  const channel = fakeChannel({ name: 'pokedex-testing' });
+  const channel = fakeStaffChannel({ name: 'pokedex-testing' });
   const edit = t.mock.fn(async () => {});
   channel.messages.fetch = async () => ({ edit });
   const update = t.mock.method(firestore, 'updateIssueFields', async () => {});
   t.mock.method(firestore, 'updateIssueClassification', async () => {});
   const issue = { id: 'ticket', text: 'problem', target: 'pokedex_bot', summary: 'old', triageMessageId: 'msg' };
-  const result = await processEvaluation(fakeGuild({ channels: [channel] }), issue, issue.id, {
+  const result = await processEvaluation(fakeStaffGuild({ channels: [channel] }), issue, issue.id, {
     complete: true, triageUpdate: 'details', reclassify: true,
   });
   assert.ok(request.mock.calls[0].arguments[1].signal instanceof AbortSignal);
@@ -191,4 +198,46 @@ test('context completion, reclassification and new details are visible in one ed
   assert.match(embed.title, /Calendar sync broke/);
   assert.ok(embed.fields.some(f => f.name.includes('Context Complete')));
   assert.ok(embed.fields.some(f => f.value === 'details'));
+});
+
+test('duplicate replies and component IDs omit the other report and staff details', async t => {
+  const { message, issues } = setup(t);
+  const issue = {
+    ...classification, id: 'internal-id', guildId: 'g1', channelId: 'c1', status: 'open',
+    reporterName: 'other-reporter', notes: [{ text: 'staff-only' }],
+  };
+  issues.mock.mockImplementation(async () => [issue]);
+  t.mock.method(firestore, 'appendThreadContext', async () => issue);
+  await processIssue(message, message.content);
+  const [payload] = message.reply.mock.calls[0].arguments;
+  assert.doesNotMatch(JSON.stringify(payload), /internal-id|other-reporter|staff-only|Calendar sync broke/);
+  assert.equal(payload.components[0].components[0].data.custom_id, `dupe_confirm_${message.id}`);
+  assert.deepEqual(payload.allowedMentions, { parse: [], repliedUser: false });
+});
+
+test('private channels add neither parent text nor duplicate candidates to classification', async t => {
+  const { message, classify, issues } = setup(t);
+  message.channel.type = ChannelType.PrivateThread;
+  await processIssue(message, message.content, { trigger: 'mention', parentMessage: { content: 'private reply' } });
+  assert.equal(classify.mock.calls[0].arguments[0].parentMessage, null);
+  assert.equal(issues.mock.callCount(), 0);
+});
+
+test('matching forum posts stay local, unrelated and foreign summaries never reach the model', async t => {
+  const { findMatchingIssue } = require('../src/services/issueIntake');
+  const scope = reportContext();
+  Object.assign(scope.channel, { type: ChannelType.PublicThread, parentId: 'forum', parent: { type: ChannelType.GuildForum } });
+  const sibling = {
+    id: 'sibling', guildId: 'g1', channelId: 'forum', threadId: 'other', source: 'forum',
+    status: 'open', summary: 'Different issue', text: 'Different problem',
+  };
+  const candidates = [sibling, { ...sibling, guildId: 'other', summary: classification.summary }];
+  t.mock.method(firestore, 'getOpenIssues', async () => candidates);
+  process.env.OPENROUTER_API_KEY = 'unit-test';
+  t.after(() => { delete process.env.OPENROUTER_API_KEY; });
+  const request = t.mock.method(global, 'fetch', async () => Response.json({}));
+  assert.equal(await findMatchingIssue(classification, 'Calendar', scope), null);
+  sibling.summary = classification.summary;
+  assert.equal((await findMatchingIssue(classification, 'Calendar', scope)).issue.id, 'sibling');
+  assert.equal(request.mock.callCount(), 0);
 });

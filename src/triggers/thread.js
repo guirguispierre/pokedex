@@ -74,9 +74,13 @@ async function describeScreenshots(message, issue, history) {
   if (!images.length) return;
   try {
     const result = await agentTriage.triageIssue({
-      text: `(vision-only follow-up for issue ${issue.id}) describe each screenshot briefly and extract visible error text`,
+      text: 'Describe each screenshot briefly and extract visible error text.',
       images,
-      ctx: { firestore, guild: message.guild, channelId: message.channel.id, reporterId: issue.reporterId },
+      ctx: {
+        firestore, guild: message.guild, channel: message.channel, channelId: message.channel.id,
+        reporterId: message.author.id, messageId: message.id,
+        excludedMessageIds: issue.excludedMessageIds, excludeModeUserIds: issue.excludeModeUserIds,
+      },
     });
     const summary = result?.evidence?.screenshot_text;
     if (summary) return `[Extracted from new screenshots]:\n${summary}`;
@@ -94,14 +98,25 @@ async function evaluateThread(message, issueId) {
 
   const startedAt = new Date().toISOString();
   const messages = await fetchChannelMessages(thread, 500);
-  const history = context.buildConversationHistory(messages, issue);
+  const participants = messages.filter(m => m.author?.id && !m.webhookId && !m.system
+    && m.author.id === (m.author.bot ? message.client?.user?.id : message.author.id));
+  const history = context.buildConversationHistory(participants, issue);
   const hint = await describeScreenshots(message, issue, history);
-  const evaluation = await context.evaluateContext(issue, history, hint);
+
+  // A merged ticket can include notes from other threads. Use only this thread's reporter messages.
+  const threadContext = history.filter(m => m.role === 'OP').map(m => ({ text: m.content }));
+  const report = { ...issue, threadContext };
+  if (issue.channelId !== thread.id && issue.messageId !== thread.id) {
+    report.text = threadContext.find(entry => entry.text)?.text || message.content;
+    report.summary = report.text?.slice(0, 100) || 'Follow-up report';
+  }
+  const { text, summary, category, priority } = report;
+  const evaluation = await context.evaluateContext({ text, summary, category, priority }, history, hint);
 
   if (context.shouldAutoResolve(evaluation, message.author.id, issue.reporterId)) {
     await context.processConversationResponse(message, issue, issueId, evaluation);
   } else {
-    const updatedIssue = await context.processEvaluation(message.guild, issue, issueId, evaluation);
+    const updatedIssue = await context.processEvaluation(message.guild, report, issueId, evaluation);
     const send = content => thread.send(typeof content === 'string' ? { content } : content);
     await runThreadDecision({
       role, issue: updatedIssue, issueId, evaluation,

@@ -1,7 +1,10 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const { toDate, toIsoString } = require('../src/utils/timestamps');
-const { queryLimit, filterRecipes, serializeIssue, serializeRecipe } = require('../src/dashboard/data');
+const { once } = require('node:events');
+const { queryLimit, publicRecipePage, serializeIssue } = require('../src/dashboard/data');
+const { startDashboard } = require('../src/dashboard/server');
+const firestore = require('../src/services/firestore');
 
 test('dashboard serializes Firestore, ISO, Date and epoch inputs without mutating records', () => {
   const iso = '2026-01-01T00:00:00.000Z';
@@ -9,8 +12,7 @@ test('dashboard serializes Firestore, ISO, Date and epoch inputs without mutatin
   const common = { id: 'abc', createdAt: iso, updatedAt: iso };
   assert.deepEqual(serializeIssue(record), { ...common, closedAt: null });
   assert.deepEqual(serializeIssue({ ...record, closedAt: 0 }), { ...common, closedAt: '1970-01-01T00:00:00.000Z' });
-  assert.deepEqual(serializeRecipe(record), common);
-  assert.deepEqual(serializeRecipe({ ...record, reviewedAt: '2026-01-01T01:00:00+01:00' }), { ...common, reviewedAt: iso });
+  assert.equal(toIsoString('2026-01-01T01:00:00+01:00'), iso);
   assert.ok(record.updatedAt instanceof Date);
 });
 
@@ -30,15 +32,77 @@ test('list queries respect defaults and clamp limits at both ends', () => {
   assert.equal(queryLimit('1000', 200), 500);
 });
 
-test('recipe filters combine case-insensitive tags, source and text', () => {
-  const recipes = [
-    { title: 'Trip', tags: ['Flight', 'travel'], source: 'Poke' },
-    { title: 'Travel', tags: ['flight'], source: 'GitHub' },
-    { title: 'Trip' },
+const approved = {
+  status: 'approved',
+  url: 'https://poke.com/r/trip',
+  title: 'Trip',
+  description: 'Find flights',
+  tags: ['Flight', 'travel'],
+  shareCount: 2,
+  sharedBy: [{ id: 'first', name: 'First' }, { id: 'second', name: 'Second' }],
+};
+
+test('public recipes contain only card data and aggregate contributor counts', () => {
+  const record = {
+    ...approved,
+    id: 'database-id', guildId: 'guild', channelId: 'channel', threadId: 'thread', messageId: 'message',
+    reviewedById: 'moderator-id', reviewedBy: 'moderator', reviewedAt: new Date(), privateNotes: 'internal',
+    description: 'Find flights <@123> https://discord.com/channels/example #123',
+    tags: [...approved.tags, { raw: 'private' }],
+  };
+  assert.deepEqual(publicRecipePage([record], {}), {
+    total: 1, contributorCount: 2,
+    recipes: [{
+      url: approved.url, source: 'Poke', title: 'Trip', description: 'Find flights',
+      tags: ['Flight', 'travel'], referCode: 'trip', shareCount: 2,
+    }],
+  });
+  assert.equal(publicRecipePage([record], { search: 'example' }).total, 0);
+});
+
+test('only approved links from recognized recipe sources appear', () => {
+  const records = [
+    { ...approved, status: 'pending' },
+    { ...approved, url: 'https://discord.com/channels/one/two/three' },
+    { ...approved, url: 'https://example.org/unknown' },
+    { ...approved, url: 'invalid' },
+    { ...approved, url: 'https://github.com/team/recipe' },
   ];
-  assert.deepEqual(filterRecipes(recipes, { tag: 'FLIGHT', source: 'poke', search: 'trip' }), [recipes[0]]);
-  assert.deepEqual(filterRecipes(recipes, { search: 'FLIGHT' }), recipes.slice(0, 2));
-  assert.deepEqual(filterRecipes(recipes, {}), recipes);
+  const { recipes } = publicRecipePage(records, {});
+  assert.deepEqual(recipes.map(r => r.source), ['GitHub']);
+  assert.equal(recipes[0].referCode, null);
+});
+
+test('recipe filters combine case-insensitive tags, source and public text', () => {
+  const records = [
+    approved,
+    { ...approved, title: 'Music', tags: ['flight'], url: 'https://github.com/music', sharedBy: [{ id: 'second' }] },
+  ];
+  const matches = publicRecipePage(records, { tag: 'FLIGHT', source: 'poke', search: 'trip' });
+  assert.deepEqual(matches.recipes.map(r => r.title), ['Trip']);
+  assert.equal(publicRecipePage(records, { search: 'FLIGHT' }).total, 2);
+  assert.equal(publicRecipePage(records, {}).contributorCount, 2);
+  assert.equal(publicRecipePage(records, { source: 'github' }).contributorCount, 1);
+});
+
+test('configured dashboard requires a header for issue data while recipe cards remain public', async t => {
+  t.mock.method(firestore, 'getApprovedRecipes', async () => [approved]);
+  t.mock.method(firestore, 'getIssueCounts', async () => ({ total: 1 }));
+  const server = startDashboard({ DASHBOARD_PORT: '0', DASHBOARD_API_KEY: 'fixture' });
+  t.after(() => new Promise(resolve => { server.close(resolve); }));
+  await once(server, 'listening');
+  const { address, port } = server.address();
+  assert.equal(address, '127.0.0.1');
+  const base = `http://127.0.0.1:${port}/api`;
+  const cards = await fetch(`${base}/recipes`).then(response => response.json());
+  assert.deepEqual(cards, publicRecipePage([approved], {}));
+  assert.equal((await fetch(`${base}/issues`)).status, 401);
+  assert.equal((await fetch(`${base}/issues/abc`)).status, 401);
+  assert.equal((await fetch(`${base}/stats?api_key=fixture`)).status, 401);
+  const stats = await fetch(`${base}/stats`, { headers: { 'X-API-Key': 'fixture' } });
+  assert.equal(stats.status, 200);
+  assert.equal(stats.headers.get('cache-control'), 'no-store');
+  assert.deepEqual(await stats.json(), { total: 1 });
 });
 
 test('browser helpers preserve quoted text and HTTP links and report failed API requests', async t => {
@@ -48,4 +112,34 @@ test('browser helpers preserve quoted text and HTTP links and report failed API 
   assert.equal(webUrl('about:blank'), null);
   t.mock.method(global, 'fetch', async () => Response.json({ error: 'Try later' }, { status: 429 }));
   await assert.rejects(fetchJson('/api/recipes'), /Try later/);
+});
+
+test('a keyless dashboard permits direct local use but declines forwarded issue requests', async t => {
+  const counts = t.mock.method(firestore, 'getIssueCounts', async () => ({ total: 3 }));
+  const server = startDashboard({ DASHBOARD_PORT: '0' });
+  t.after(() => new Promise(resolve => { server.close(resolve); }));
+  await once(server, 'listening');
+  const url = `http://127.0.0.1:${server.address().port}/api/stats`;
+  const forwarded = await fetch(url, { headers: { 'X-Forwarded-For': '192.0.2.1' } });
+  assert.equal(forwarded.status, 403);
+  assert.equal(counts.mock.callCount(), 0);
+  const direct = await fetch(url);
+  assert.deepEqual(await direct.json(), { total: 3 });
+  assert.equal(direct.headers.get('referrer-policy'), 'no-referrer');
+  assert.equal(direct.headers.get('cache-control'), 'no-store');
+});
+
+test('production without a dashboard key serves recipes but no staff data', async t => {
+  t.mock.method(firestore, 'getApprovedRecipes', async () => [approved]);
+  const counts = t.mock.method(firestore, 'getIssueCounts', async () => ({ total: 1 }));
+  for (const env of [{ NODE_ENV: 'production' }, { DYNO: 'worker.1', DASHBOARD_API_KEY: 'changeme' }]) {
+    const server = startDashboard({ DASHBOARD_PORT: '0', ...env });
+    t.after(() => new Promise(resolve => { server.close(resolve); }));
+    await once(server, 'listening');
+    const url = `http://127.0.0.1:${server.address().port}/api`;
+    assert.equal((await fetch(`${url}/stats`)).status, 403);
+    assert.equal((await fetch(`${url}/issues`)).status, 403);
+    assert.equal((await fetch(`${url}/recipes`)).status, 200);
+  }
+  assert.equal(counts.mock.callCount(), 0);
 });

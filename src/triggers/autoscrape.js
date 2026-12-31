@@ -1,3 +1,4 @@
+const { isPublicChannel } = require('../utils/publicChannel');
 const { ChannelType, EmbedBuilder } = require('discord.js');
 const { getConfig } = require('../config/config');
 const firestore = require('../services/firestore');
@@ -10,7 +11,7 @@ async function handleAutoScrape(thread) {
   if (!enabled) return;
 
   // Only handle forum channel threads
-  if (!thread.parent || thread.parent.type !== ChannelType.GuildForum) return;
+  if (thread.parent?.type !== ChannelType.GuildForum || !isPublicChannel(thread)) return;
 
   // Check if this is a show-and-tell forum
   const parentName = thread.parent.name.toLowerCase();

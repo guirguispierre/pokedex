@@ -1,13 +1,14 @@
-const { SlashCommandBuilder, EmbedBuilder, ActionRowBuilder, ButtonBuilder, ButtonStyle, ChannelType, PermissionFlagsBits } = require('discord.js');
+const { SlashCommandBuilder, EmbedBuilder, ActionRowBuilder, ButtonBuilder, ButtonStyle, ChannelType } = require('discord.js');
 const { fetchChannelMessages } = require('../utils/channelMessages');
 const { planRetag, writeRetags } = require('../recipes/retag');
 const firestore = require('../services/firestore');
 const { getConfig } = require('../config/config');
 const { extractTags, inferSource } = require('../recipes/extractors');
 const { generateRecipeTags } = require('../services/recipeTagger');
-
-// URL regex — matches http/https links (no g flag to avoid stateful .test() failures)
-const URL_REGEX = /https?:\/\/[^\s<>"')\]]+/i;
+const { canManageMessages } = require('../utils/permissions');
+const { isPublicChannel } = require('../utils/publicChannel');
+const { findStaffChannel } = require('../services/triage');
+const { recipeLink, serializeRecipe } = require('../recipes/public');
 
 const commandData = new SlashCommandBuilder()
   .setName('recipes')
@@ -89,12 +90,8 @@ const commandData = new SlashCommandBuilder()
 
 const DELETE_DENIED = 'You can only delete recipes you shared, or you need **Manage Messages** permission.';
 
-function canManageRecipes(interaction) {
-  return interaction.member?.permissions?.has(PermissionFlagsBits.ManageMessages);
-}
-
 function canDeleteRecipe(interaction, recipe) {
-  return canManageRecipes(interaction) || recipe.sharedBy?.some(s => s.id === interaction.user.id);
+  return canManageMessages(interaction) || recipe.sharedBy?.some(s => s.id === interaction.user.id);
 }
 
 async function execute(interaction) {
@@ -102,7 +99,7 @@ async function execute(interaction) {
 
   // Mod-only subcommands require ManageMessages
   const modOnly = ['scrape', 'pending', 'approve-all', 'grab', 'approve', 'retag'];
-  if (modOnly.includes(sub) && !canManageRecipes(interaction)) {
+  if (modOnly.includes(sub) && !canManageMessages(interaction)) {
     return interaction.reply({ content: 'You need **Manage Messages** permission to use this command.', ephemeral: true });
   }
 
@@ -133,6 +130,9 @@ async function executeScrape(interaction) {
     });
   }
 
+  if (!isPublicChannel(channel)) {
+    return interaction.reply({ content: 'Only public channels and threads can be imported.', ephemeral: true });
+  }
   const autoApprove = interaction.options.getBoolean('auto-approve') ?? false;
 
   // Find the approval channel (only needed if not auto-approving)
@@ -141,13 +141,13 @@ async function executeScrape(interaction) {
     approvalChannel = findApprovalChannel(interaction.guild);
     if (!approvalChannel) {
       return interaction.reply({
-        content: 'Could not find a recipe approval channel. Set one with `/config set recipe_approval_channel <channel-name>` or create a #recipe-approval channel.\n\nOr use `auto-approve: true` to skip approval.',
+        content: 'Create a private #recipe-approval channel for staff. Set one with `/config set recipe_approval_channel <channel-name>`.',
         ephemeral: true,
       });
     }
   }
 
-  await interaction.deferReply();
+  await interaction.deferReply({ ephemeral: true });
 
   const maxMessages = interaction.options.getInteger('limit') || 100;
   const isForum = channel.type === ChannelType.GuildForum;
@@ -231,12 +231,12 @@ async function executeScrape(interaction) {
 async function executeList(interaction) {
   await interaction.deferReply({ ephemeral: true });
 
-  const recipes = await firestore.getApprovedRecipes(25);
+  const recipes = (await firestore.getApprovedRecipes(25)).map(serializeRecipe).filter(Boolean);
   if (recipes.length === 0) {
     return interaction.editReply('No approved recipes yet! Use `/recipes scrape` to import from #show-and-tell, then approve them.');
   }
 
-  const dashboardUrl = process.env.DASHBOARD_URL || 'http://localhost:3000';
+  const dashboardUrl = process.env.DASHBOARD_URL;
   const lines = recipes.slice(0, 20).map((r, i) => {
     const shares = r.shareCount > 1 ? ` (${r.shareCount} shares)` : '';
     const src = r.source ? ` \`${r.source}\`` : '';
@@ -247,9 +247,9 @@ async function executeList(interaction) {
     .setTitle('Community Recipes')
     .setColor(0xf0c840)
     .setDescription(lines.join('\n'))
-    .addFields({ name: 'Full Collection', value: `[View all recipes on the web](${dashboardUrl}/recipes)` })
     .setFooter({ text: `${recipes.length} approved recipes` })
     .setTimestamp();
+  if (dashboardUrl) embed.addFields({ name: 'Full Collection', value: `[View all recipes on the web](${dashboardUrl}/recipes)` });
 
   return interaction.editReply({ embeds: [embed] });
 }
@@ -257,12 +257,12 @@ async function executeList(interaction) {
 // --- ADD ---
 
 async function executeAdd(interaction) {
-  const url = interaction.options.getString('url').trim();
+  const url = recipeLink(interaction.options.getString('url').trim())?.url.href;
   const title = interaction.options.getString('title') || null;
   const tagsRaw = interaction.options.getString('tags') || '';
 
-  if (!URL_REGEX.test(url)) {
-    return interaction.reply({ content: 'That doesn\'t look like a valid URL.', ephemeral: true });
+  if (!url) {
+    return interaction.reply({ content: 'Use a share link from a supported recipe site, such as Poke, GitHub or Google Docs.', ephemeral: true });
   }
 
   // Check if already exists
@@ -278,16 +278,16 @@ async function executeAdd(interaction) {
   const approvalChannel = findApprovalChannel(interaction.guild);
   if (!approvalChannel) {
     return interaction.reply({
-      content: 'Could not find a recipe approval channel. Set one with `/config set recipe_approval_channel <channel-name>`.',
+      content: 'Create a private #recipe-approval channel for staff. Set one with `/config set recipe_approval_channel <channel-name>`.',
       ephemeral: true,
     });
   }
 
-  await interaction.deferReply();
+  await interaction.deferReply({ ephemeral: true });
 
   const recipe = {
     url,
-    title: title || await fetchPageTitle(url) || extractTitleFromUrl(url),
+    title: title || extractTitleFromUrl(url),
     description: null,
     referCode: getPokeCode(url),
     sharedBy: [{ id: interaction.user.id, name: interaction.user.username, sharedAt: new Date().toISOString() }],
@@ -309,7 +309,7 @@ async function executeAdd(interaction) {
     .setColor(0xf0c840)
     .setDescription(
       `[${recipe.title || url}](${url})\n\n` +
-      `Your recipe has been sent to ${approvalChannel} for review. It will appear on the recipe page once approved.`
+      `Your recipe is awaiting staff review. It will appear on the recipe page once approved.`
     )
     .addFields(
       { name: 'Source', value: recipe.source || 'Unknown', inline: true },
@@ -353,7 +353,7 @@ async function executePending(interaction) {
 // --- APPROVE ALL ---
 
 async function executeApproveAll(interaction) {
-  await interaction.deferReply();
+  await interaction.deferReply({ ephemeral: true });
 
   const pending = await firestore.getPendingRecipes(500);
   if (pending.length === 0) {
@@ -396,9 +396,12 @@ async function executeGrab(interaction) {
     });
   }
 
+  if (!isPublicChannel(channel)) {
+    return interaction.reply({ content: 'Only public channels and threads can be imported.', ephemeral: true });
+  }
   const autoApprove = interaction.options.getBoolean('auto-approve') ?? false;
 
-  await interaction.deferReply();
+  await interaction.deferReply({ ephemeral: true });
 
   const importRecipe = createRecipeImporter(await firestore.getAllRecipes(500), {
     guildId: interaction.guild.id,
@@ -428,8 +431,8 @@ async function executeGrab(interaction) {
     return interaction.editReply('No links found in this thread.');
   }
 
-  const statusText = autoApprove ? 'live on the website' : 'sent for approval';
-  const dashboardUrl = process.env.DASHBOARD_URL || 'https://pokedex-recipes.vercel.app';
+  const statusText = autoApprove ? 'approved' : 'pending review';
+  const dashboardUrl = process.env.DASHBOARD_URL;
   const truncationNote = truncated
     ? `\n_(limited to ${MAX_URLS_PER_GRAB} new recipes — run again to process the rest)_`
     : '';
@@ -454,7 +457,7 @@ async function executeGrab(interaction) {
     embed.addFields({ name: `Recipes (${statusText})`, value: lines.join('\n').slice(0, 1024) });
   }
 
-  if (autoApprove) {
+  if (autoApprove && dashboardUrl) {
     embed.addFields({ name: 'Recipe Page', value: `[View on website](${dashboardUrl})` });
   }
 
@@ -466,7 +469,7 @@ async function executeGrab(interaction) {
 async function executeApprove(interaction) {
   const recipeId = interaction.options.getString('id').trim();
 
-  await interaction.deferReply();
+  await interaction.deferReply({ ephemeral: true });
 
   const recipe = await firestore.getRecipeById(recipeId);
   if (!recipe) {
@@ -582,7 +585,7 @@ async function autocomplete(interaction) {
 
   try {
     if (sub === 'approve') {
-      if (!canManageRecipes(interaction)) return interaction.respond([]);
+      if (!canManageMessages(interaction)) return interaction.respond([]);
       const pending = await firestore.getPendingRecipes(50);
       const filtered = pending
         .filter(r =>
@@ -677,7 +680,7 @@ async function handleRecipeButton(interaction) {
   const match = /^recipe_(approve|decline|delete)_(.+)$/.exec(interaction.customId);
   if (!match) return interaction.reply({ content: 'Unknown recipe action.', ephemeral: true });
   const [, action, recipeId] = match;
-  if (action !== 'delete' && !canManageRecipes(interaction)) {
+  if (action !== 'delete' && !canManageMessages(interaction)) {
     return interaction.reply({ content: 'You need **Manage Messages** permission to approve or decline recipes.', ephemeral: true });
   }
 
@@ -711,10 +714,7 @@ async function handleRecipeButton(interaction) {
 
 function findApprovalChannel(guild) {
   const configName = getConfig('recipe_approval_channel') || 'recipe-approval';
-  return guild.channels.cache.find(ch =>
-    ch.isTextBased() && !ch.isThread() &&
-    (ch.name === configName || ch.name.toLowerCase().includes(configName.toLowerCase()))
-  );
+  return findStaffChannel(guild, configName);
 }
 
 async function fetchForumThreads(channel) {
@@ -753,7 +753,7 @@ function getForumTags(thread, forumChannel) {
     .filter(Boolean);
 }
 
-// One duplicate index per scrape. Avoid title and AI calls for links we've already seen.
+// One duplicate index per scrape. Avoid AI calls for links we've already seen.
 function createRecipeImporter(existing, { guildId, reviewer, approvalChannel }) {
   const urls = new Set(existing.filter(r => r.url).map(r => normalizeUrl(r.url)));
   const codes = new Set(existing.map(r => r.referCode).filter(Boolean));
@@ -762,10 +762,7 @@ function createRecipeImporter(existing, { guildId, reviewer, approvalChannel }) 
     const referCode = getPokeCode(url);
     if (isDuplicateRecipe(url, referCode, urls, codes)) return null;
 
-    let title = thread?.name || extractTitleFromMessage(msg.content, url);
-    if (thread && isPokeLink(url) && title === extractTitleFromUrl(url)) {
-      title = await fetchPageTitle(url) || title;
-    }
+    const title = thread?.name || extractTitleFromMessage(msg.content, url);
 
     const description = cleanDescription(msg.content);
     const source = inferSource(url);
@@ -797,9 +794,9 @@ function createRecipeImporter(existing, { guildId, reviewer, approvalChannel }) 
 
 function extractLinks(text) {
   if (!text) return [];
-  // Use a new regex with g flag for matchAll (URL_REGEX is g-free for .test() usage)
   const matches = text.match(/https?:\/\/[^\s<>"')\]]+/gi) || [];
-  return [...new Set(matches.map(u => u.replace(/[.,;:!?)]+$/, '')))];
+  const links = matches.map(u => recipeLink(u.replace(/[.,;:!?)]+$/, ''))?.url.href);
+  return [...new Set(links.filter(Boolean))];
 }
 
 function extractTitleFromMessage(text, url) {
@@ -838,51 +835,10 @@ function extractTitleFromUrl(url) {
   }
 }
 
-/**
- * Fetch the <title> tag from a URL for better recipe names.
- */
-async function fetchPageTitle(url) {
-  try {
-    const res = await fetch(url, {
-      signal: AbortSignal.timeout(5000),
-      headers: { 'User-Agent': 'Pokedex-Bot/1.0' },
-      redirect: 'follow',
-    });
-
-    if (!res.ok) return null;
-
-    const contentType = res.headers.get('content-type') || '';
-    if (!contentType.includes('text/html')) return null;
-
-    const html = await res.text();
-    const match = html.match(/<title[^>]*>([^<]+)<\/title>/i);
-    if (match && match[1]) {
-      const title = match[1].trim()
-        .replace(/\s+/g, ' ')
-        .replace(/\|.*$/, '')  // Remove "| Site Name" suffixes
-        .replace(/-\s*$/, '')
-        .trim();
-      return title.length > 3 ? title.slice(0, 150) : null;
-    }
-    return null;
-  } catch {
-    return null;
-  }
-}
-
 function cleanDescription(text) {
   if (!text) return null;
   const cleaned = text.replace(/https?:\/\/[^\s<>"')\]]+/gi, '').replace(/[<>[\]()]/g, '').trim();
   return cleaned.length > 10 ? cleaned.slice(0, 300) : null;
-}
-
-function isPokeLink(url) {
-  try {
-    const h = new URL(url).hostname.toLowerCase();
-    return h === 'poke.com' || h.endsWith('.poke.com');
-  } catch {
-    return false;
-  }
 }
 
 function getPokeCode(url) {
@@ -944,6 +900,6 @@ module.exports = {
   requiresOpenRouter: ['retag'],
   // Exported for autoscrape trigger
   extractLinks, normalizeUrl, inferSource, extractTags, extractTitleFromMessage,
-  extractTitleFromUrl, fetchPageTitle, cleanDescription, getPokeCode, isPokeLink,
+  extractTitleFromUrl, cleanDescription, getPokeCode,
   isDuplicateRecipe, findApprovalChannel, postApprovalEmbed, createRecipeImporter, getForumTags,
 };

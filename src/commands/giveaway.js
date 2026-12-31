@@ -124,7 +124,7 @@ async function handleReroll(interaction) {
   // Fetch giveaway from Firestore
   const giveawaySnap = await db.collection('giveaways').doc(messageId).get();
 
-  if (!giveawaySnap.exists) {
+  if (!giveawaySnap.exists || giveawaySnap.data().guildId !== interaction.guildId) {
     return interaction.editReply({
       content: '❌ Giveaway not found. Make sure you have the correct message ID.',
     });
@@ -139,7 +139,7 @@ async function handleReroll(interaction) {
   }
 
   try {
-    const channel = await interaction.client.channels.fetch(giveawayData.channelId);
+    const channel = await interaction.guild.channels.fetch(giveawayData.channelId);
     const message = await channel.messages.fetch(giveawayData.messageId);
 
     // Get reactions
@@ -250,6 +250,7 @@ function scheduleGiveawayEnd(client, messageId, message, winners, duration) {
 
       // Send congratulations message
       await freshMessage.reply({
+        allowedMentions: { users: selectedWinners.map(winner => winner.id) },
         content: `🎉 **Congratulations ${winnerMentions}!** You won the giveaway!`,
       });
 
