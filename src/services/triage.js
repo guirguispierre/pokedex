@@ -52,35 +52,72 @@ function buildFeedbackThemeButtons(issueId, themeIndex) {
   return buttonRow(issueId ? 'triage' : 'fb', issueId || themeIndex, [...STATUS_ACTIONS, 'delete']);
 }
 
+function issueMessageUrl(issue) {
+  const { guildId, channelId, threadId, messageId, source } = issue;
+  // Older feedback summaries and MCP submissions have synthetic message IDs.
+  if (!guildId || !messageId || source === 'feedback' || source === 'mcp'
+      || channelId === 'mcp' || channelId === 'feedback-analysis'
+      || String(messageId).startsWith('mcp-')) return null;
+  // A forum starter has the same ID as its original thread. A merge can change threadId.
+  const isStarter = ['forum', 'feedback-scrape', 'feedback-triage'].includes(source);
+  const destination = isStarter ? messageId : source === 'recovered' ? issue.originalThreadId || threadId : channelId;
+  return destination ? `https://discord.com/channels/${guildId}/${destination}/${messageId}` : null;
+}
+
+function issueTitle(issue) {
+  return issue.summary?.trim() || issue.text?.trim().split('\n', 1)[0] || 'Issue report';
+}
+
+function addIssueContext(embed, issue, reserved = 0) {
+  const details = issue.contextFields || {};
+  const parent = typeof issue.splitFromIssueId === 'string' && issue.splitFromIssueId.trim();
+  const fields = [
+    { name: 'Parent Issue', value: parent && `\`${parent}\``, inline: true },
+    { name: 'Feature', value: details.feature, inline: true },
+    { name: 'Frequency', value: details.frequency, inline: true },
+    { name: 'Expected', value: details.expected },
+    { name: 'Actual', value: details.actual },
+    { name: 'Context Update', value: issue.contextUpdate },
+  ].filter(({ value }) => typeof value === 'string' && value.trim());
+
+  // Split the remaining Discord budget so a long value never hides the next detail.
+  let remaining = 6000 - embed.length - reserved - fields.reduce((sum, field) => sum + field.name.length, 0);
+  for (const [index, field] of fields.entries()) {
+    const limit = Math.min(1024, Math.floor(remaining / (fields.length - index)));
+    if (limit < 1) break;
+    const text = field.value.trim();
+    const value = text.length > limit ? `${text.slice(0, limit - 1).replace(/\p{Surrogate}$/u, '')}…` : text;
+    embed.addFields({ ...field, value });
+    remaining -= value.length;
+  }
+}
+
 function buildIssueEmbed(issue, issueId, { usedFallback = false } = {}) {
   const isSelf = issue?.target === 'pokedex_bot';
   const priority = issue.priority || 'unclassified';
   const color = isSelf ? 0x8b5cf6 : priorityColor(priority);
-  const selfPrefix = isSelf ? (usedFallback ? '[Pokedex self → fallback] ' : '[Pokedex self] ') : '';
+  const selfPrefix = isSelf ? '[Pokedex bot] ' : '';
   // isFinite excludes NaN/Infinity/string — only real ticket numbers get the prefix.
   const hasNumber = Number.isFinite(issue.number);
   const numberPrefix = hasNumber ? `#${issue.number} — ` : '';
 
-  const hasOriginalMessageLink = issue.guildId
-    && issue.channelId
-    && issue.messageId
-    && issue.channelId !== 'mcp'
-    && !String(issue.messageId).startsWith('mcp-');
-  const messageLink = hasOriginalMessageLink
-    ? `https://discord.com/channels/${issue.guildId}/${issue.channelId}/${issue.messageId}`
-    : null;
+  const messageLink = issueMessageUrl(issue);
 
   const embed = new EmbedBuilder()
-    .setTitle(`${numberPrefix}${selfPrefix}${issue.summary || '(no summary)'}`.slice(0, 256))
+    .setTitle(`${numberPrefix}${selfPrefix}${issueTitle(issue)}`.slice(0, 256))
     .setColor(color)
     .addFields(
       { name: 'Priority', value: priority, inline: true },
       { name: 'Category', value: issue.category?.replace(/_/g, ' ') || 'other', inline: true },
-      { name: 'Reporter', value: issue.reporterName || 'unknown', inline: true },
-      { name: 'Reasoning', value: (issue.reasoning || '(no reasoning provided)').slice(0, 1024) },
     )
     .setFooter({ text: hasNumber ? `Ticket #${issue.number} | Issue ID: ${issueId}` : `Issue ID: ${issueId}` })
     .setTimestamp();
+
+  if (issue.reporterName) {
+    embed.addFields({ name: issue.source === 'feedback' ? 'Requested by' : 'Reporter', value: issue.reporterName, inline: true });
+  }
+  if (issue.reasoning) embed.addFields({ name: 'Reasoning', value: issue.reasoning.slice(0, 1024) });
+  if (usedFallback) embed.addFields({ name: 'Routing', value: 'The bot testing channel was unavailable.' });
 
   if (issue.assigneeName) {
     embed.addFields({ name: 'Assigned To', value: issue.assigneeName, inline: true });
@@ -109,9 +146,9 @@ function buildIssueEmbed(issue, issueId, { usedFallback = false } = {}) {
   }
 
   if (issue.contextComplete === true) {
-    embed.addFields({ name: '✅ Context Complete', value: 'Enough info for a developer to investigate' });
+    embed.addFields({ name: '✅ Context Complete', value: 'Marked complete' });
   } else if (issue.source === 'forum') {
-    embed.addFields({ name: '⏳ Gathering Context', value: 'Pokedex is talking to the reporter' });
+    embed.addFields({ name: '⏳ Gathering Context', value: 'Context is still incomplete.' });
   }
 
   if (Array.isArray(issue.additionalContext) && issue.additionalContext.length > 0) {
@@ -130,6 +167,8 @@ function buildIssueEmbed(issue, issueId, { usedFallback = false } = {}) {
     }
   }
 
+  // Staff actions may append one more field after the base message is built.
+  addIssueContext(embed, issue, 256 + 1024);
   return embed;
 }
 
@@ -213,7 +252,7 @@ async function postIssueEmbed(guild, issue, issueId) {
 function buildDigestEmbed(issues) {
   const grouped = {};
   for (const issue of issues) {
-    const key = issue.priority;
+    const key = Object.hasOwn(PRIORITY_COLORS, issue.priority) ? issue.priority : 'unclassified';
     if (!grouped[key]) grouped[key] = [];
     grouped[key].push(issue);
   }
@@ -229,8 +268,9 @@ function buildDigestEmbed(issues) {
     if (!items || items.length === 0) continue;
 
     const lines = items.map(i => {
-      const link = `https://discord.com/channels/${i.guildId}/${i.channelId}/${i.messageId}`;
-      return `• [${i.category}] ${i.summary} ([link](${link}))`;
+      const link = issueMessageUrl(i);
+      const category = i.category?.replace(/_/g, ' ') || 'other';
+      return `• [${category}] ${issueTitle(i)}${link ? ` ([link](${link}))` : ''}`;
     });
     embed.addFields({ name: `${priority.toUpperCase()} (${items.length})`, value: lines.join('\n').slice(0, 1024) });
   }
@@ -277,6 +317,6 @@ function startDigestScheduler(guild) {
 }
 
 module.exports = {
-  priorityColor, postIssueEmbed, postDigest, startDigestScheduler, findStaffChannel, findTriageChannel, isTriageChannel,
-  buildIssueEmbed, buildTriageButtons, buildFeedbackThemeButtons, isTriageEnabled,
+  issueMessageUrl, issueTitle, priorityColor, postIssueEmbed, postDigest, startDigestScheduler, findStaffChannel, findTriageChannel, isTriageChannel,
+  addIssueContext, buildIssueEmbed, buildTriageButtons, buildFeedbackThemeButtons, isTriageEnabled,
 };

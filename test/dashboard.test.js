@@ -83,11 +83,14 @@ test('recipe filters combine case-insensitive tags, source and public text', () 
   assert.equal(publicRecipePage(records, { search: 'FLIGHT' }).total, 2);
   assert.equal(publicRecipePage(records, {}).contributorCount, 2);
   assert.equal(publicRecipePage(records, { source: 'github' }).contributorCount, 1);
+  assert.equal(publicRecipePage(records, { search: ' GitHub ' }).total, 1);
+  assert.equal(publicRecipePage([{ ...approved, url: 'https://poke.com/r/code' }], { search: 'CODE' }).total, 1);
 });
 
 test('configured dashboard requires a header for issue data while recipe cards remain public', async t => {
   t.mock.method(firestore, 'getApprovedRecipes', async () => [approved]);
   t.mock.method(firestore, 'getIssueCounts', async () => ({ total: 1 }));
+  t.mock.method(firestore, 'isEnabled', () => true);
   const server = startDashboard({ DASHBOARD_PORT: '0', DASHBOARD_API_KEY: 'fixture' });
   t.after(() => new Promise(resolve => { server.close(resolve); }));
   await once(server, 'listening');
@@ -116,6 +119,7 @@ test('browser helpers preserve quoted text and HTTP links and report failed API 
 
 test('a keyless dashboard permits direct local use but declines forwarded issue requests', async t => {
   const counts = t.mock.method(firestore, 'getIssueCounts', async () => ({ total: 3 }));
+  t.mock.method(firestore, 'isEnabled', () => true);
   const server = startDashboard({ DASHBOARD_PORT: '0' });
   t.after(() => new Promise(resolve => { server.close(resolve); }));
   await once(server, 'listening');
@@ -132,6 +136,7 @@ test('a keyless dashboard permits direct local use but declines forwarded issue 
 test('production without a dashboard key serves recipes but no staff data', async t => {
   t.mock.method(firestore, 'getApprovedRecipes', async () => [approved]);
   const counts = t.mock.method(firestore, 'getIssueCounts', async () => ({ total: 1 }));
+  t.mock.method(firestore, 'isEnabled', () => true);
   for (const env of [{ NODE_ENV: 'production' }, { DYNO: 'worker.1', DASHBOARD_API_KEY: 'changeme' }]) {
     const server = startDashboard({ DASHBOARD_PORT: '0', ...env });
     t.after(() => new Promise(resolve => { server.close(resolve); }));
@@ -142,4 +147,40 @@ test('production without a dashboard key serves recipes but no staff data', asyn
     assert.equal((await fetch(`${url}/recipes`)).status, 200);
   }
   assert.equal(counts.mock.callCount(), 0);
+});
+
+
+test('issue stats and combined filters use the same loaded rows across all statuses', async () => {
+  const { selectIssues } = await import('../src/dashboard/public/dashboard.mjs');
+  const issues = [
+    { status: 'open', priority: 'high', category: 'bug', number: 12 },
+    { status: 'fixed', priority: 'high', category: 'bug', number: 23 },
+    { status: 'acknowledged', priority: 'low', category: 'suggestion', reporterName: 'Alice' },
+  ];
+  assert.equal(selectIssues(issues).length, 3);
+  assert.equal(selectIssues(issues, { priority: 'high' }).length, 2);
+  assert.deepEqual(selectIssues(issues, { status: 'fixed', priority: 'high', search: '23' }), [issues[1]]);
+  assert.deepEqual(selectIssues(issues, { category: 'suggestion', search: ' ALICE ' }), [issues[2]]);
+});
+
+test('unavailable storage does not look like an empty dashboard', async t => {
+  t.mock.method(firestore, 'isEnabled', () => false);
+  const server = startDashboard({ DASHBOARD_PORT: '0', DASHBOARD_API_KEY: 'fixture' });
+  t.after(() => new Promise(resolve => { server.close(resolve); }));
+  await once(server, 'listening');
+  const url = `http://127.0.0.1:${server.address().port}/api`;
+  assert.equal((await fetch(`${url}/issues`)).status, 401);
+  assert.equal((await fetch(`${url}/recipes`)).status, 503);
+  for (const endpoint of ['issues', 'stats', 'issues/example']) {
+    const response = await fetch(`${url}/${endpoint}`, { headers: { 'X-API-Key': 'fixture' } });
+    assert.equal(response.status, 503);
+  }
+});
+
+test('missing recipe titles use only approved public text or the source', () => {
+  const { recipes } = publicRecipePage([
+    { ...approved, title: 'Untitled Recipe', description: 'Find flights' },
+    { ...approved, title: '<@123456789012345678>', description: 'https://example.org' },
+  ], {});
+  assert.deepEqual(recipes.map(recipe => recipe.title), ['Find flights', 'Poke recipe']);
 });

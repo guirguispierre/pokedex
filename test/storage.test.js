@@ -19,7 +19,8 @@ function mockDatabase(t, db) {
 }
 
 function issues(t, data) {
-  const doc = id => ({ id, update: patch => Object.assign(data[id], patch) });
+  let nextId = 0;
+  const doc = (id = `child-${++nextId}`) => ({ id, update: patch => Object.assign(data[id], patch) });
   mockDatabase(t, {
     collection: () => ({ doc }),
     runTransaction: async run => {
@@ -27,6 +28,8 @@ function issues(t, data) {
       const result = await run({
         get: async ref => ({ id: ref.id, exists: !!data[ref.id], data: () => data[ref.id] }),
         update: (ref, patch) => writes.push(() => ref.update(patch)),
+        set: (ref, entry) => writes.push(() => { data[ref.id] = entry; }),
+        create: (ref, entry) => writes.push(() => { data[ref.id] = entry; }),
         delete: ref => writes.push(() => { delete data[ref.id]; }),
       });
       for (const write of writes) write();
@@ -137,4 +140,21 @@ test('config parsing follows the declared type and retains commas in text fields
   await config.init();
   assert.equal(config.getConfig('agent_max_tool_calls'), 3);
   assert.deepEqual(config.getConfig('categories'), ['bug']);
+});
+
+test('filing commits split tickets, numbers and parent exactly once across retries', async t => {
+  const docs = { primary: { number: 7, status: 'open' }, issues: { next: 10 } };
+  issues(t, docs);
+  const fields = { filedAt: '2026-06-01', contextComplete: true };
+  const children = [{ summary: 'Sync' }, { summary: 'Login' }];
+  const result = await firestore.commitIssueFiling('primary', fields, children);
+  assert.equal(result.number, 7);
+  assert.deepEqual(result.children.map(c => c.number), [11, 12]);
+  for (const { id, ...child } of result.children) assert.deepEqual(docs[id], child);
+  assert.equal(docs.primary.filedAt, fields.filedAt);
+  assert.equal(await firestore.commitIssueFiling('primary', fields, children), null);
+  assert.equal(docs.issues.next, 12);
+  assert.equal(Object.keys(docs).length, 4);
+  await assert.rejects(firestore.commitIssueFiling('missing', fields, children), /Could not find/);
+  assert.equal(docs.issues.next, 12);
 });

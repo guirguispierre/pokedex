@@ -4,15 +4,15 @@ const { describe, test } = require('node:test');
 const assert = require('node:assert/strict');
 const { buildFilePlan } = require('../src/services/contextEvaluator');
 
-describe('buildFilePlan — children and numbers', () => {
-  test('zero distinct bugs → no children, receipt uses primary number', () => {
+describe('buildFilePlan — split tickets', () => {
+  test('zero distinct bugs → no children or speculative receipt', () => {
     const plan = buildFilePlan({
       issue: { id: 'p', number: 100, summary: 'primary' },
       evaluation: { distinctBugs: [], contextFields: {} },
     });
     assert.equal(plan.children.length, 0);
-    assert.deepEqual(plan.numbers, [100]);
-    assert.match(plan.receipt, /Filed as #100\./);
+    assert.equal(Object.hasOwn(plan, 'numbers'), false);
+    assert.equal(Object.hasOwn(plan, 'receipt'), false);
   });
 
   test('one distinct bug → still no children (slice(1) is empty)', () => {
@@ -21,10 +21,10 @@ describe('buildFilePlan — children and numbers', () => {
       evaluation: { distinctBugs: [{ summary: 'same bug' }], contextFields: {} },
     });
     assert.equal(plan.children.length, 0);
-    assert.deepEqual(plan.numbers, [100]);
+    assert.equal(plan.fields.summary, 'primary');
   });
 
-  test('three distinct bugs → 2 children with placeholder numbers', () => {
+  test('three distinct bugs → two children with their own context', () => {
     const plan = buildFilePlan({
       issue: { id: 'p', number: 100, summary: 'a' },
       evaluation: {
@@ -37,8 +37,8 @@ describe('buildFilePlan — children and numbers', () => {
       },
     });
     assert.equal(plan.children.length, 2);
-    assert.deepEqual(plan.numbers, [100, 101, 102]);
-    assert.match(plan.receipt, /#100, #101, and #102/);
+    assert.deepEqual(plan.children.map(c => c.summary), ['b', 'c']);
+    assert.ok(plan.children.every(c => !Object.hasOwn(c, 'number')));
     // Child carries its context fields.
     assert.deepEqual(plan.children[0].contextFields, {
       expected: 'e2', actual: 'a2', feature: 'f', frequency: 'q',
@@ -63,10 +63,13 @@ describe('buildFilePlan — children and numbers', () => {
     const plan = buildFilePlan({
       issue: {
         id: 'p', number: 1, summary: 'a',
-        reporterId: 'u1', reporterName: 'alice', target: 'pokedex_bot',
+        reporterId: 'u1', reporterName: 'alice', target: 'pokedex_bot', guildId: 'guild',
+        threadId: 'linked', triageMessageId: 'parent-message', notes: ['private'],
       },
       evaluation: { distinctBugs: [{ summary: 'a' }, { summary: 'b' }], contextFields: {} },
     });
+    assert.equal(plan.children[0].guildId, 'guild');
+    for (const key of ['threadId', 'triageMessageId', 'notes']) assert.ok(!Object.hasOwn(plan.children[0], key));
     assert.equal(plan.children[0].reporterId, 'u1');
     assert.equal(plan.children[0].reporterName, 'alice');
     assert.equal(plan.children[0].target, 'pokedex_bot');
@@ -105,13 +108,4 @@ describe('buildFilePlan — receipt fields', () => {
     });
     assert.equal(plan.fields.summary, 'fallback summary');
   });
-});
-
-test('unnumbered reports do not invent a ticket number in the receipt', () => {
-  const plan = buildFilePlan({
-    issue: { id: 'p' },
-    evaluation: { distinctBugs: [{ summary: 'first' }, { summary: 'second' }] },
-  });
-  assert.deepEqual(plan.numbers, []);
-  assert.match(plan.receipt, /Filed as \(no number\)/);
 });

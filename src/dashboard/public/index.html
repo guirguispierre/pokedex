@@ -382,7 +382,7 @@
         <div class="logo-text"><span class="accent">Pokedex</span><span class="dim">Issue Tracker</span></div>
       </div>
       <div class="header-right">
-        <div class="live-badge">Live</div>
+        <div class="live-badge">Loading</div>
         <button class="btn" id="refresh-btn">Refresh</button>
       </div>
     </div>
@@ -394,7 +394,7 @@
     </form>
 
     <div class="stats-grid anim" style="animation-delay:0.08s">
-      <div class="stat-card glass" data-filter="all"><div class="stat-label">Total</div><div class="stat-value" id="stat-total">-</div></div>
+      <div class="stat-card glass" data-filter="all"><div class="stat-label">Loaded</div><div class="stat-value" id="stat-total">-</div></div>
       <div class="stat-card glass" data-filter="status:open"><div class="stat-label">Open</div><div class="stat-value" id="stat-open">-</div></div>
       <div class="stat-card glass" data-filter="status:closed"><div class="stat-label">Closed</div><div class="stat-value" id="stat-closed">-</div></div>
       <div class="stat-card glass critical" data-filter="priority:critical"><div class="stat-label">Critical</div><div class="stat-value" id="stat-critical">-</div></div>
@@ -405,30 +405,19 @@
 
     <div class="filters anim" style="animation-delay:0.15s">
       <select class="filter-select" id="filter-status">
-        <option value="">All Status</option>
+        <option value="">All statuses</option>
         <option value="open" selected>Open</option>
         <option value="closed">Closed</option>
-        <option value="resolved">Resolved</option>
-        <option value="fixed">Fixed</option>
-        <option value="acknowledged">Acknowledged</option>
-        <option value="escalated">Escalated</option>
       </select>
       <select class="filter-select" id="filter-priority">
-        <option value="">All Priority</option>
+        <option value="">All priorities</option>
         <option value="critical">Critical</option>
         <option value="high">High</option>
         <option value="medium">Medium</option>
         <option value="low">Low</option>
       </select>
       <select class="filter-select" id="filter-category">
-        <option value="">All Categories</option>
-        <option value="bug">Bug</option>
-        <option value="feature_request">Feature Request</option>
-        <option value="ux_issue">UX Issue</option>
-        <option value="performance">Performance</option>
-        <option value="security">Security</option>
-        <option value="infrastructure">Infrastructure</option>
-        <option value="other">Other</option>
+        <option value="">All categories</option>
       </select>
       <input class="filter-input" type="text" id="search" placeholder="Search issues...">
       <span class="filter-count" id="filter-count"></span>
@@ -446,7 +435,7 @@
 
       <div class="state-msg" id="empty" style="display:none;">
         <div class="icon">&#128270;</div>
-        <p>No issues match your filters</p>
+        <p></p>
       </div>
     </div>
   </div>
@@ -459,9 +448,9 @@
   </div>
 
   <script type="module">
-    import { escapeHtml, fetchJson, webUrl } from '/dashboard.mjs';
+    import { escapeHtml, fetchJson, selectIssues, webUrl } from '/dashboard.mjs';
 
-    let allIssues = [];
+    let allIssues = null;
     const byId = id => document.getElementById(id);
     const statusFilter = byId('filter-status');
     const priorityFilter = byId('filter-priority');
@@ -487,13 +476,16 @@
       refresh.disabled = true;
       try {
         const headers = apiKey ? { 'X-API-Key': apiKey } : {};
-        const [data, stats] = await Promise.all([fetchJson('/api/issues', headers), fetchJson('/api/stats', headers)]);
+        const data = await fetchJson('/api/issues', headers);
         keyForm.hidden = true;
         allIssues = data.issues;
-        for (const key of ['total', 'open', 'closed']) byId(`stat-${key}`).textContent = stats[key] ?? 0;
-        for (const key of ['critical', 'high', 'medium', 'low']) {
-          byId(`stat-${key}`).textContent = stats.byPriority?.[key] ?? 0;
+        // Each count corresponds to the rows a click will display.
+        for (const card of cards) {
+          card.querySelector('.stat-value').textContent = selectIssues(allIssues, cardFilters(card)).length;
         }
+        updateOptions(statusFilter, 'status', ['open', 'closed']);
+        updateOptions(priorityFilter, 'priority', ['critical', 'high', 'medium', 'low']);
+        updateOptions(categoryFilter, 'category');
         filterIssues();
         liveBadge.textContent = 'Live';
         liveBadge.classList.remove('offline');
@@ -507,7 +499,7 @@
           if (locked) loading.textContent = apiKey ? 'Invalid dashboard API key.' : 'Enter your dashboard API key to view issues.';
           apiKey = '';
           keyForm.hidden = !locked;
-          allIssues = [];
+          allIssues = null;
           byId('issue-list').replaceChildren();
           byId('detail-body').replaceChildren();
           byId('detail-title').textContent = '';
@@ -523,36 +515,61 @@
       }
     }
 
+    function updateOptions(select, field, defaults = []) {
+      const selected = select.value;
+      const values = new Set([...defaults, ...allIssues.map(issue => issue[field]).filter(Boolean)]);
+      select.replaceChildren(select.options[0]);
+      for (const value of values) {
+        const label = String(value).replaceAll('_', ' ').replace(/^./, c => c.toUpperCase());
+        select.add(new Option(label, value));
+      }
+      select.value = values.has(selected) ? selected : '';
+    }
+
+    function cardFilters(card) {
+      const [field, value] = card.dataset.filter.split(':');
+      return value ? { [field]: value } : {};
+    }
+
     function filterIssues() {
-      const query = search.value.trim().toLowerCase();
-      const filtered = allIssues.filter(issue => {
-        if (statusFilter.value && issue.status !== statusFilter.value) return false;
-        if (priorityFilter.value && issue.priority !== priorityFilter.value) return false;
-        if (categoryFilter.value && issue.category !== categoryFilter.value) return false;
-        return !query || [issue.summary, issue.text, issue.reporterName, issue.id]
-          .some(text => text?.toLowerCase().includes(query));
+      if (!allIssues) return;
+      const filtered = selectIssues(allIssues, {
+        status: statusFilter.value, priority: priorityFilter.value,
+        category: categoryFilter.value, search: search.value,
       });
-      byId('filter-count').textContent = `${filtered.length} issue${filtered.length === 1 ? '' : 's'}`;
+      byId('filter-count').textContent = allIssues.length
+        ? `Showing ${filtered.length} of the latest ${allIssues.length} issue${allIssues.length === 1 ? '' : 's'}`
+        : '';
+      byId('empty').querySelector('p').textContent = allIssues.length ? 'No issues match your filters' : 'No issues recorded yet';
       renderIssues(filtered);
     }
 
-    for (const filter of [statusFilter, priorityFilter, categoryFilter]) {
-      filter.addEventListener('change', () => {
-        cards.forEach(card => card.classList.remove('active'));
-        filterIssues();
-      });
+    function onFilterChange() {
+      cards.forEach(card => card.classList.remove('active'));
+      filterIssues();
     }
-    search.addEventListener('input', filterIssues);
+
+    for (const filter of [statusFilter, priorityFilter, categoryFilter]) {
+      filter.addEventListener('change', onFilterChange);
+    }
+    search.addEventListener('input', onFilterChange);
     cards.forEach(card => {
       card.addEventListener('click', () => {
+        if (!allIssues) return;
         const active = !card.classList.contains('active');
-        const [type, value] = card.dataset.filter.split(':');
         cards.forEach(item => item.classList.toggle('active', active && item === card));
-        statusFilter.value = active && type === 'status' ? value : '';
-        priorityFilter.value = active && type === 'priority' ? value : '';
+        const filters = active ? cardFilters(card) : {};
+        statusFilter.value = filters.status || '';
+        priorityFilter.value = filters.priority || '';
+        categoryFilter.value = '';
+        search.value = '';
         filterIssues();
       });
     });
+
+    function issueTitle(issue) {
+      return issue.summary?.trim() || issue.text?.trim().slice(0, 100) || `Issue ${issue.number ?? issue.id}`;
+    }
 
     function renderIssues(issues) {
       const list = byId('issue-list');
@@ -560,9 +577,9 @@
       byId('empty').style.display = issues.length ? 'none' : 'block';
       list.innerHTML = issues.map((issue, index) => {
         const date = issue.createdAt ? new Date(issue.createdAt).toLocaleDateString('en-US', { month: 'short', day: 'numeric' }) : '-';
-        const status = escapeHtml(issue.status || 'open');
+        const status = escapeHtml(issue.status || 'Status unavailable');
         const priority = escapeHtml(issue.priority || 'unclassified');
-        const excerpt = issue.text || '';
+        const excerpt = issue.summary && issue.text !== issue.summary ? issue.text || '' : '';
         const icon = issue.attachments?.length
           ? '<span style="color:var(--gold-soft);margin-right:4px;" title="Has attachments">🖼️</span>'
           : '';
@@ -570,11 +587,11 @@
           <div class="status"><span class="status-dot ${status}"></span>${status}</div>
           <div><span class="priority ${priority}">${priority}</span></div>
           <div>
-            <div class="issue-title">${icon}${escapeHtml(issue.summary || 'No summary')}</div>
+            <div class="issue-title">${icon}${escapeHtml(issueTitle(issue))}</div>
             <div class="issue-excerpt">${escapeHtml(excerpt.slice(0, 100))}${excerpt.length > 100 ? '...' : ''}</div>
           </div>
           <div><span class="category">${escapeHtml(issue.category || 'other').replaceAll('_', ' ')}</span></div>
-          <div class="reporter">${escapeHtml(issue.reporterName || 'unknown')}</div>
+          <div class="reporter">${escapeHtml(issue.reporterName)}</div>
           <div class="date">${date}</div>
         </div>`;
       }).join('');
@@ -589,30 +606,42 @@
       const url = webUrl(attachment.url);
       const name = escapeHtml(attachment.name || 'Attachment');
       if (!url) return name;
-      const label = `📎 ${name} (${Math.round((attachment.size || 0) / 1024)}KB)`;
+      const size = Number.isFinite(attachment.size) ? ` (${Math.ceil(attachment.size / 1024)} KB)` : '';
+      const label = `📎 ${name}${size}`;
       return `<a href="${url}" target="_blank" rel="noopener noreferrer" style="display:block;margin:8px 0;color:var(--gold-soft);">${label}</a>`;
     }
 
     function showDetail(id) {
       const issue = allIssues.find(item => item.id === id);
       if (!issue) return;
-      const date = issue.createdAt ? new Date(issue.createdAt).toLocaleString() : 'Unknown';
-      const status = escapeHtml(issue.status || 'open');
+      const date = issue.createdAt ? new Date(issue.createdAt).toLocaleString() : '';
+      const status = escapeHtml(issue.status || 'Status unavailable');
       const priority = escapeHtml(issue.priority || 'unclassified');
       const attachments = issue.attachments || [];
       const context = (issue.threadContext || []).map(item => typeof item === 'string' ? item : item.text);
-      byId('detail-title').textContent = issue.summary || 'No summary';
+      const fields = [
+        ['Issue ID', id],
+        [issue.source === 'feedback' ? 'Requested by' : 'Reporter', issue.reporterName],
+        ['Reported', date],
+        ['Full report', issue.text],
+        ['Parent issue', issue.splitFromIssueId],
+        ['Source reports', issue.sourceIssueIds?.join(', ')],
+        ['Feature', issue.contextFields?.feature],
+        ['Frequency', issue.contextFields?.frequency],
+        ['Expected', issue.contextFields?.expected],
+        ['Actual', issue.contextFields?.actual],
+        ['Context update', issue.contextUpdate],
+        ['Triage notes', issue.reasoning],
+      ].filter(([, value]) => value);
+      byId('detail-title').textContent = issueTitle(issue);
       byId('detail-body').innerHTML = `
         <div class="d-tags">
           <span class="priority ${priority}">${priority}</span>
           <span class="category">${escapeHtml(issue.category || 'other').replaceAll('_', ' ')}</span>
           <span class="status" style="font-size:12px;"><span class="status-dot ${status}"></span>${status}</span>
         </div>
-        <div class="d-field"><div class="d-label">Issue ID</div><div class="d-value mono">${escapeHtml(id)}</div></div>
-        <div class="d-field"><div class="d-label">Reporter</div><div class="d-value" style="color:var(--gold-soft)">${escapeHtml(issue.reporterName || 'unknown')}</div></div>
-        <div class="d-field"><div class="d-label">Reported</div><div class="d-value">${date}</div></div>
-        <div class="d-field"><div class="d-label">Full Report</div><div class="d-value">${escapeHtml(issue.text || '(no text)')}</div></div>
-        <div class="d-field"><div class="d-label">AI Reasoning</div><div class="d-value mono">${escapeHtml(issue.reasoning || 'No reasoning')}</div></div>
+        ${fields.map(([name, value]) => `<div class="d-field">
+          <div class="d-label">${name}</div><div class="d-value">${escapeHtml(value)}</div></div>`).join('')}
         ${attachments.length ? `<div class="d-field"><div class="d-label">Attachments (${attachments.length})</div>
           <div class="d-value">${attachments.map(renderAttachment).join('')}</div></div>` : ''}
         ${context.length ? `<div class="d-field"><div class="d-label">Thread Context (${context.length})</div>

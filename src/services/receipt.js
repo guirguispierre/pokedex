@@ -1,37 +1,44 @@
-const NA = '(not provided)';
+const IDENTITY_DISCLOSURE = "I'm Pokedex, an automated bot that collects bug reports for the engineering team.";
+
+function hasTicketNumber(number) {
+  return Number.isSafeInteger(number) && number >= 0;
+}
 
 function numberList(numbers) {
-  const tags = numbers.map(n => `#${n}`);
-  // Defensive: empty input would otherwise produce ", and undefined" — leak it
-  // straight into the user-facing receipt. Surface the unusual state plainly.
-  if (tags.length === 0) return '(no number)';
-  if (tags.length === 1) return tags[0];
-  if (tags.length === 2) return `${tags[0]} and ${tags[1]}`;
-  return `${tags.slice(0, -1).join(', ')}, and ${tags[tags.length - 1]}`;
+  const tags = numbers.filter(hasTicketNumber).map(n => `#${n}`);
+  if (tags.length < 3) return tags.join(' and ');
+  return `${tags.slice(0, -1).join(', ')}, and ${tags.at(-1)}`;
 }
 
-// Templated closing receipt. `numbers` is one or more ticket numbers (multi-bug
-// splits list all of them). `fields` is the structured ticket content.
+// Preserve the primary slot even when only the children have ticket numbers.
+function filingSummary(numbers) {
+  if (numbers.length && numbers.every(hasTicketNumber)) return `Filed as ${numberList(numbers)}.`;
+  if (numbers.length <= 1) return 'Report filed. Ticket number unavailable.';
+
+  const [primary, ...children] = numbers;
+  const missing = children.filter(n => !hasTicketNumber(n)).length;
+  const lines = [`Filed ${numbers.length} tickets.`];
+  lines.push(hasTicketNumber(primary) ? `Main ticket #${primary}.` : 'Main ticket number unavailable.');
+  const others = numberList(children);
+  if (others) lines.push(`Also filed ${others}.`);
+  if (missing === 1) lines.push('One additional ticket number is unavailable.');
+  if (missing > 1) lines.push(`${missing} additional ticket numbers are unavailable.`);
+  return lines.join(' ');
+}
+
 function buildReceipt(numbers, fields = {}) {
-  return [
-    `Filed as ${numberList(numbers)}.`,
-    'What the team will see:',
-    `- Issue: ${fields.summary || NA}`,
-    `- Expected: ${fields.expected || NA}`,
-    `- Actual: ${fields.actual || NA}`,
-    `- Scope: ${fields.scope || NA}`,
-    'Expected response: a human will follow up.',
-  ].join('\n');
+  const lines = [filingSummary(numbers)];
+  for (const [label, value] of [
+    ['Issue', fields.summary], ['Expected', fields.expected], ['Actual', fields.actual], ['Scope', fields.scope],
+  ]) {
+    if (typeof value === 'string' && value.trim()) lines.push(`- **${label}** ${value.trim()}`);
+  }
+  const receipt = lines.join('\n');
+  return receipt.length > 2000 ? `${receipt.slice(0, 1999)}…` : receipt;
 }
 
-// Sent when the bot stops asking because it hit MAX_QUESTION_TURNS. Tells the
-// reporter that question-time is over and points them at /addcontext for
-// anything they remember afterward.
 function buildTurnCapNotice() {
-  return [
-    "That's all the questions I'll ask — filing your report now.",
-    'If you remember more later, run `/addcontext` in this thread (or right-click a message → **Add to Pokedex context**) and the team will see it.',
-  ].join('\n');
+  return "That's all my questions. To add details later, use `/addcontext` in this thread or right-click your own message and choose **Add to Pokedex context**.";
 }
 
-module.exports = { buildReceipt, numberList, buildTurnCapNotice };
+module.exports = { IDENTITY_DISCLOSURE, buildReceipt, numberList, buildTurnCapNotice };

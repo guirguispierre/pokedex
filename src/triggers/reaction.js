@@ -56,8 +56,7 @@ async function handleReaction(reaction, user) {
     return;
   }
 
-  const context = isSuggestion ? `[This is a SUGGESTION/FEATURE REQUEST, not a bug report]: ${text}` : text;
-  enqueue(() => processIssue(message, context));
+  return enqueue(message, () => processIssue(message, text, { trigger: isSuggestion ? 'suggestion' : 'bug' }));
 }
 
 module.exports = { handleReaction };

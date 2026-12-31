@@ -1,6 +1,6 @@
 const { SlashCommandBuilder, EmbedBuilder, MessageFlags, ChannelType } = require('discord.js');
 const firestore = require('../services/firestore');
-const { postIssueEmbed, priorityColor } = require('../services/triage');
+const { postIssueEmbed, priorityColor, issueMessageUrl, issueTitle, addIssueContext } = require('../services/triage');
 const { classifyIssue } = require('../services/openrouter');
 const { refreshTriageEmbedForIssue } = require('../services/addContext');
 const { collectAttachments } = require('../services/issueIntake');
@@ -287,6 +287,7 @@ async function handleRecover(interaction) {
     reasoning: classification.reasoning,
     attachments,
     source: 'recovered',
+    originalThreadId: thread.id,
   };
 
   // Build threadContext from all human messages (except the first which becomes the main text)
@@ -347,22 +348,20 @@ async function handleView(interaction) {
   if (!issue) return interaction.editReply(`Issue \`${issueId}\` not found.`);
 
   const color = priorityColor(issue.priority);
-  const hasMessageLink = issue.guildId && issue.channelId && issue.messageId
-    && issue.channelId !== 'mcp'
-    && !String(issue.messageId).startsWith('mcp-');
-  const messageLink = hasMessageLink
-    ? `https://discord.com/channels/${issue.guildId}/${issue.channelId}/${issue.messageId}`
-    : null;
+  const messageLink = issueMessageUrl(issue);
 
   const embed = new EmbedBuilder()
-    .setTitle(issue.summary || 'Untitled Issue')
+    .setTitle(issueTitle(issue).slice(0, 256))
     .setColor(color)
     .addFields(
       { name: 'Status', value: (issue.status || 'open').toUpperCase(), inline: true },
       { name: 'Priority', value: issue.priority || 'unclassified', inline: true },
       { name: 'Category', value: issue.category?.replace(/_/g, ' ') || 'other', inline: true },
-      { name: 'Reporter', value: issue.reporterName || 'unknown', inline: true },
     );
+
+  if (issue.reporterName) {
+    embed.addFields({ name: issue.source === 'feedback' ? 'Requested by' : 'Reporter', value: issue.reporterName, inline: true });
+  }
 
   if (issue.assigneeName) {
     embed.addFields({ name: 'Assigned To', value: issue.assigneeName, inline: true });
@@ -375,7 +374,7 @@ async function handleView(interaction) {
   }
 
   if (issue.reasoning) {
-    embed.addFields({ name: 'AI Reasoning', value: issue.reasoning });
+    embed.addFields({ name: 'Reasoning', value: issue.reasoning.slice(0, 1024) });
   }
 
   if (issue.text) {
@@ -403,6 +402,7 @@ async function handleView(interaction) {
   }
 
   embed.setFooter({ text: `Issue ID: ${issueId}` }).setTimestamp();
+  addIssueContext(embed, issue);
 
   await interaction.editReply({ embeds: [embed] });
 }
@@ -594,15 +594,11 @@ function issueListField(issue, showAssignee) {
   const status = (issue.status || 'open').toUpperCase();
   const category = issue.category?.replace(/_/g, ' ') || 'other';
   const assignee = showAssignee && issue.assigneeName ? ` • assigned: ${issue.assigneeName}` : '';
-  const hasMessageLink = issue.guildId && issue.channelId && issue.messageId
-    && issue.channelId !== 'mcp'
-    && !String(issue.messageId).startsWith('mcp-');
-  const link = hasMessageLink
-    ? ` • [jump](https://discord.com/channels/${issue.guildId}/${issue.channelId}/${issue.messageId})`
-    : '';
+  const url = issueMessageUrl(issue);
+  const link = url ? ` • [jump](${url})` : '';
 
   return {
-    name: `${priorityEmoji(issue.priority)} ${issue.summary?.slice(0, 80) || 'Untitled'}`,
+    name: `${priorityEmoji(issue.priority)} ${issueTitle(issue).slice(0, 80)}`,
     value: `\`${issue.id}\` • ${status} • ${category}${assignee}${link}`.slice(0, 1024),
   };
 }
@@ -656,7 +652,7 @@ async function autocomplete(interaction) {
       })
       .slice(0, 25)
       .map(i => ({
-        name: `${i.id.slice(0, 8)}… | ${(i.status || 'open').toUpperCase()} | ${(i.summary || 'Untitled').slice(0, 60)}`,
+        name: `${i.id.slice(0, 8)}… | ${(i.status || 'open').toUpperCase()} | ${issueTitle(i).slice(0, 60)}`,
         value: i.id,
       }));
     await interaction.respond(filtered);

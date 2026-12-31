@@ -21,7 +21,7 @@ function collectAttachments(attachments = []) {
 
 async function classifyReport(text, attachments, context, options = {}) {
   if (getConfig('agent_enabled') === false) {
-    const result = await classifyIssue(text);
+    const result = await classifyIssue(text, { suggestion: options.trigger === 'suggestion' });
     return {
       ...result,
       target: 'poke_product',

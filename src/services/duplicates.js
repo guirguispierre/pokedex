@@ -1,9 +1,7 @@
-/**
- * Duplicate issue detection — Jaccard (fast) + AI-powered (accurate).
- */
-
 const { requestJsonContent, parseJsonContent } = require('./openrouter');
 const { hasOpenRouterConfig } = require('../config/featureGates');
+
+const CLUSTER_LIMIT = 60;
 
 function tokenize(text) {
   return text
@@ -53,10 +51,13 @@ function findDuplicate(newSummary, newText, existingIssues, threshold = 0.4) {
 }
 
 function formatIssues(issues) {
-  return issues.map((issue, i) => {
-    const reporters = (issue.reporterIds || []).length || 1;
-    return `[${i + 1}] ID: ${issue.id} | Category: ${issue.category || 'other'} | Priority: ${issue.priority || 'medium'} | Reporters: ${reporters}\nSummary: ${issue.summary || 'No summary'}`;
-  }).join('\n\n');
+  return JSON.stringify(issues.map((issue, i) => ({
+    index: i + 1,
+    category: issue.category,
+    priority: issue.priority,
+    summary: issue.summary,
+    reporters: issue.reporterIds?.length || (issue.reporterId ? 1 : undefined),
+  })));
 }
 
 /**
@@ -77,35 +78,15 @@ async function findDuplicateAI(newSummary, newCategory, existingIssues, confiden
   const candidates = existingIssues.slice(0, 50);
   const issueList = formatIssues(candidates);
 
-  const systemPrompt = `You are a duplicate issue detector for poke.com's issue tracker. Your job is to determine if a NEW issue is a duplicate of any EXISTING issue.
-
-Two issues are duplicates if they describe the SAME specific problem or feature request. Issues in the same product area but about DIFFERENT problems are NOT duplicates.
-
-Examples:
-- "Gmail labels not applying" and "Labels fail when applied to threads" → DUPLICATE (same bug)
-- "Gmail labels not applying" and "Gmail sync is slow" → NOT DUPLICATE (different problems in same area)
-- "Add PayPal payouts" and "Add crypto payouts" → NOT DUPLICATE (different feature requests, though related)
-- "iMessage not sending" and "Messages stuck in iMessage" → DUPLICATE (same core problem)
-
-## Existing Issues
-${issueList}
-
-## New Issue
-Category: ${newCategory || 'other'}
-Summary: ${newSummary}
-
-If the new issue is a duplicate of an existing one, return:
-{"isDuplicate": true, "matchIndex": <1-based index from list>, "confidence": <0-100>, "reason": "brief explanation"}
-
-If NOT a duplicate, return:
-{"isDuplicate": false, "confidence": 0, "reason": "brief explanation"}
-
-Return ONLY valid JSON.`;
+  const systemPrompt = `Compare the new report to the numbered candidates.
+Match only the same specific problem or request. A shared feature alone is insufficient.
+Return a JSON object with isDuplicate (boolean), matchIndex (the matching candidate index or null),
+and confidence (number from 0 to 100).`;
 
   try {
     const content = await requestJsonContent(
       'Pokedex Duplicate Detector', systemPrompt,
-      `Is this new issue a duplicate of any existing issue?\n\nNew issue summary: ${newSummary}\nCategory: ${newCategory}`,
+      `Candidates: ${issueList}\\nNew report: ${JSON.stringify({ summary: newSummary, category: newCategory })}`,
     );
     const parsed = parseJsonContent(content);
     if (parsed.isDuplicate !== true || !Number.isFinite(parsed.confidence)
@@ -126,45 +107,23 @@ Return ONLY valid JSON.`;
  * Used by the /feedback-triage reorganize command.
  *
  * @param {Array} issues - All open issues to check for duplicates
- * @returns {Array} Array of clusters: [{ canonical: issue, duplicates: [issue, ...], reason }]
+ * @returns {Promise<Array|null>} Verified groups, or null if the scan failed.
  */
 async function findDuplicateClustersAI(issues) {
   if (!issues || issues.length < 2) return [];
-  if (!hasOpenRouterConfig()) return [];
+  if (!hasOpenRouterConfig()) return null;
 
-  const candidates = issues.slice(0, 60);
-  const issueList = formatIssues(candidates);
-
-  const systemPrompt = `You are a duplicate issue detector for poke.com's issue tracker. Analyze ALL of these issues and identify groups of duplicates — issues that describe the SAME specific problem or feature request.
-
-Rules:
-- Two issues are duplicates ONLY if they describe the SAME specific problem or request
-- Issues in the same product area but about DIFFERENT problems are NOT duplicates
-- Each group should have a "canonical" issue (the one with the most detail or most reporters) and "duplicates" (the others that should be merged into it)
-- Issues that have no duplicates should NOT appear in any group
-
-## Issues
-${issueList}
-
-Return ONLY valid JSON:
-{
-  "clusters": [
-    {
-      "canonicalIndex": <1-based index of the main issue to keep>,
-      "duplicateIndices": [<1-based indices of issues to merge into canonical>],
-      "reason": "Why these are the same issue"
-    }
-  ]
-}
-
-If no duplicates are found, return: {"clusters": []}`;
+  const candidates = issues.slice(0, CLUSTER_LIMIT);
+  const systemPrompt = `Group the numbered reports that describe the same specific problem or request.
+A shared feature alone is insufficient. Each report can appear in at most one group.
+Return a JSON object with a clusters array. Each group must include canonicalIndex (the index
+of the most detailed report), duplicateIndices (an array of other matching indices) and a short reason.
+Use {"clusters":[]} when no reports match.`;
 
   try {
-    const content = await requestJsonContent(
-      'Pokedex Duplicate Cluster Detector', systemPrompt, 'Find all duplicate clusters in the issues listed above.',
-    );
+    const content = await requestJsonContent('Pokedex Duplicate Cluster Detector', systemPrompt, formatIssues(candidates));
     const { clusters } = parseJsonContent(content);
-    if (!Array.isArray(clusters)) return [];
+    if (!Array.isArray(clusters)) return null;
 
     // Never merge an issue outside the submitted list or into more than one group.
     const assigned = new Set();
@@ -187,11 +146,11 @@ If no duplicates are found, return: {"clusters": []}`;
         result.push({ canonical, duplicates, reason: group.reason || 'AI-detected duplicates' });
       }
     }
-    return result;
+    return clusters.length && !result.length ? null : result;
   } catch (err) {
     console.error('AI duplicate cluster detection failed:', err.message);
-    return [];
+    return null;
   }
 }
 
-module.exports = { findDuplicate, findDuplicateAI, findDuplicateClustersAI, jaccardSimilarity };
+module.exports = { CLUSTER_LIMIT, findDuplicate, findDuplicateAI, findDuplicateClustersAI, jaccardSimilarity };

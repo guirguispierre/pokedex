@@ -28,6 +28,12 @@ function displayText(value, limit) {
     .replace(/\s+/g, ' ').trim().slice(0, limit);
 }
 
+function recipeTitle(recipe) {
+  const title = typeof recipe.title === 'string' ? recipe.title.trim() : '';
+  if (title && !/^untitled( recipe)?$/i.test(title)) return title;
+  return displayText(recipe.description, 80) || (recipe.source ? `${recipe.source} recipe` : 'Recipe');
+}
+
 // Only publish fields rendered by the community page. Never spread a Firestore
 // document here: it includes Discord IDs, review history and original sharers.
 function serializeRecipe(recipe) {
@@ -36,15 +42,17 @@ function serializeRecipe(recipe) {
   if (!link) return null;
   const { source, url } = link;
   const tags = Array.isArray(recipe.tags) ? recipe.tags : [];
+  const description = displayText(recipe.description, 150);
+  const title = recipeTitle({ title: displayText(recipe.title, 80), source, description }).slice(0, 80);
   return {
     url: url.href,
     source,
-    title: displayText(recipe.title, 80),
-    description: displayText(recipe.description, 150),
+    title,
+    description,
     referCode: source === 'Poke' ? url.pathname.split('/').filter(Boolean).at(-1) || null : null,
     tags: tags.map(tag => displayText(tag, 80)).filter(Boolean),
     shareCount: Number.isSafeInteger(recipe.shareCount) && recipe.shareCount > 0 ? recipe.shareCount : 1,
   };
 }
 
-module.exports = { recipeLink, serializeRecipe };
+module.exports = { recipeLink, recipeTitle, serializeRecipe };

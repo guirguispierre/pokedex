@@ -2,6 +2,8 @@ const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const { ChannelType, MessageFlags, PermissionFlagsBits, PermissionsBitField } = require('discord.js');
 const firestore = require('../src/services/firestore');
+const { buildIssueEmbed } = require('../src/services/triage');
+const { buildTriageRefreshPayload } = require('../src/services/addContext');
 const issue = require('../src/commands/issue');
 
 async function run(subcommand, options = {}, overrides = {}) {
@@ -76,10 +78,60 @@ test('/issue view formats Firestore note timestamps and skips invalid dates', as
   assert.doesNotMatch(notes.value, /NaN/);
 });
 
+test('staff views show the parent ticket and each saved detail once', async t => {
+  const ticket = {
+    summary: 'Events missing', splitFromIssueId: 'parent', contextUpdate: ' Verified on iOS ',
+    contextFields: { feature: 'Calendar', frequency: 'Once', expected: ' Events ', actual: 'Empty list' },
+  };
+  t.mock.method(firestore, 'getIssueById', async () => ticket);
+  const [view] = await run('view', { id: 'child' });
+  for (const embed of [view.embeds[0], buildIssueEmbed(ticket, 'child')]) {
+    const fields = embed.toJSON().fields;
+    for (const [name, value] of Object.entries({
+      'Parent Issue': '`parent`', Feature: 'Calendar', Frequency: 'Once',
+      Expected: 'Events', Actual: 'Empty list', 'Context Update': 'Verified on iOS',
+    })) {
+      assert.deepEqual(fields.filter(field => field.name === name).map(field => field.value), [value]);
+    }
+  }
+});
+
+test('partial context omits blank or malformed details', () => {
+  const fields = buildIssueEmbed({
+    splitFromIssueId: false, contextUpdate: [], contextFields: { feature: '  ', frequency: 'Once', expected: {} },
+  }, 'issue').toJSON().fields;
+  assert.deepEqual(fields.map(field => field.name), ['Priority', 'Category', 'Frequency']);
+});
+
+test('staff views bound long details and leave space for a staff action on refresh', async t => {
+  const long = '🔹'.repeat(1300);
+  const ticket = {
+    summary: 's'.repeat(500), splitFromIssueId: 'parent', source: 'forum', guildId: 'guild',
+    channelId: 'channel', messageId: 'message', threadId: 'thread', reporterName: 'Name', assigneeName: 'Mod',
+    text: long, reasoning: long, threadContext: Array(16).fill({ text: long }), notes: [{ text: long }],
+    attachments: [{ name: long, url: 'https://example.org/file' }], additionalContext: [{ text: long }],
+    contextFields: { expected: long, actual: long, feature: long, frequency: long }, contextUpdate: long,
+  };
+  t.mock.method(firestore, 'getIssueById', async () => ticket);
+  const [view] = await run('view', { id: 'child' });
+  const field = { name: 'A'.repeat(256), value: 'v'.repeat(1024) };
+  const refresh = buildTriageRefreshPayload(ticket, 'child', { field });
+  for (const { embeds: [embed] } of [view, refresh]) {
+    assert.ok(embed.length <= 6000);
+    const fields = embed.toJSON().fields;
+    assert.ok(fields.length <= 25 && fields.every(entry => entry.value.length <= 1024));
+    for (const name of ['Expected', 'Actual', 'Feature', 'Frequency', 'Context Update']) {
+      const detail = fields.find(entry => entry.name === name).value;
+      assert.match(detail, /^🔹+…$/u);
+    }
+  }
+});
+
 test('/issue mine shows only the caller’s reports in this server and omits staff details', async t => {
   const own = {
     id: 'own', reporterId: 'reporter', summary: 'Calendar', status: 'open', guildId: 'guild',
     notes: [{ text: 'internal' }], assigneeName: 'staff', threadContext: [{ text: 'other conversation' }],
+    splitFromIssueId: 'parent-secret', contextUpdate: 'staff-only', contextFields: { expected: 'private-details' },
   };
   const lookup = t.mock.method(firestore, 'getRecentIssuesByReporter', async () => [
     own, { ...own, id: 'unrelated', reporterId: 'other' }, { ...own, id: 'elsewhere', guildId: 'another' },
@@ -89,7 +141,7 @@ test('/issue mine shows only the caller’s reports in this server and omits sta
   const fields = result.embeds[0].toJSON().fields;
   assert.equal(fields.length, 1);
   assert.match(fields[0].value, /own/);
-  assert.doesNotMatch(JSON.stringify(result), /internal|staff|other conversation/);
+  assert.doesNotMatch(JSON.stringify(result), /internal|staff|other conversation|parent-secret|private-details/);
 });
 
 test('/issue status remains available as a private aggregate for ordinary members', async t => {

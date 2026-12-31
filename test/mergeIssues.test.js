@@ -75,8 +75,11 @@ test('invalid targets, self-merges and foreign sources do not write', async () =
 });
 
 test('reorganize checks current status, transfers thread ownership, and counts only committed sources', async t => {
-  const canonical = { id: 'a', status: 'open', threadId: 'old', summary: 'Calendar' };
-  const duplicates = [{ id: 'b', status: 'open', threadId: 'new' }, { id: 'c', status: 'open' }];
+  const canonical = { id: 'a', guildId: params.guildId, status: 'open', threadId: 'old', summary: 'Calendar' };
+  const duplicates = [
+    { id: 'b', guildId: params.guildId, status: 'open', threadId: 'new' },
+    { id: 'c', guildId: params.guildId, status: 'open' },
+  ];
   const db = fakeDb({ a: canonical, b: duplicates[0], c: { ...duplicates[1], status: 'closed' } });
   t.mock.getter(admin, 'firestore', () => () => db);
   t.mock.method(require('../src/services/firestore'), 'getOpenIssues', async () => [canonical, ...duplicates]);

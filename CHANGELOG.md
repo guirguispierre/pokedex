@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+### Fixed
+- `/help` lists registered actions and permissions. `/changelog` distinguishes the installed version from historical entries and preserves long release notes.
+- Feedback themes reference their source reports. Ticket receipts use saved numbers and omit unsupported promises about support replies.
+- Report follow-ups ask each question once. Split reports are saved together, and a full queue tells new reporters to retry.
+- Dashboard counts reflect the loaded reports. Recipe imports and approvals distinguish saved records from failed writes or notifications.
+
 ### Added
 - `/xp-reindex` admin slash command (Manage Server) - recovers XP for messages sent while the bot was offline. It replays the live 1-minute-per-user XP cooldown over Discord message history from the last award before the current start, covering channels and threads. Defaults to `dry_run: true`, which only reports. `since` (e.g. `36h`, `2d`, or a date) widens the scan. Re-running is safe: each level doc stores `lastXPAt` (last award time), so a second run awards nothing. Messages after the gateway is ready are left to the live path. `since` only widens the window for members whose last award predates the restart; members active since then stay at the default, to avoid double counting. Recovered level-ups are not announced. Live `awardXP` now runs in a Firestore transaction so it can't clobber a concurrent reindex.
 

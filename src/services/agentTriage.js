@@ -9,20 +9,20 @@ function buildSystemPrompt() {
   const priorities = getConfig('priorities') || ['critical', 'high', 'medium', 'low'];
   const categories = getConfig('categories') || ['bug', 'feature_request', 'ux_issue', 'performance', 'security', 'suggestion', 'other'];
 
-  return `You are Pokedex, a smart issue triage bot for poke.com's Discord community.
+  return `You are Pokedex, the Discord issue triage bot for poke.com.
 
 ## Platform Context
-poke.com is an AI assistant living inside iMessage/WhatsApp/SMS. Integrations include Gmail, Outlook, Google Calendar, Notion, Linear, GitHub, Asana, Todoist, Ramp, Netlify, Vercel, Supabase. "Recipes" are workflow templates.
+poke.com is a messaging assistant that connects to other apps. Recipes are workflow templates.
 
 ## Your job
-Classify a reported issue. You have tools available: consider whether they would meaningfully improve the classification before calling them. Don't call tools just to call them. If the text (and image, if any) is clearly sufficient, go straight to the final JSON.
+Classify the report using the supplied text and any images. Only use tools when you need more evidence.
 
 ## Target routing
-- target: "pokedex_bot" — the complaint is about THIS Discord bot (Pokedex). Phrases: "you're doing it wrong", "the bot misclassified", "pokedex ignored my message".
+- target: "pokedex_bot" — the report concerns Pokedex, this Discord bot.
 - target: "poke_product" — the complaint is about poke.com the product (integrations, AI behavior, messaging, etc.). This is the default.
 
 ## Capability gaps
-If you identify that you could have triaged better *if* you had a capability you don't have (e.g., log query, video frame analysis, specific Recipe internals), report ONE gap in capability_gap: { title, detail }. Be disciplined — only genuinely load-bearing gaps. Wishful-thinking gaps are worse than no gaps.
+If a missing capability prevented you from classifying this report, describe what was missing and why in capability_gap. Otherwise return null.
 
 ## Vision
 If an image is attached, extract visible error text, which screen/app is shown, and any relevant app state. Put findings in evidence.screenshot_text.
@@ -30,27 +30,19 @@ If an image is attached, extract visible error text, which screen/app is shown, 
 ## Mention type (only set when called for a mention trigger; otherwise omit)
 Set mentionType to one of:
 - "new_issue": the message (or its parent, on a reply) describes a real issue. Proceed with full classification.
-- "followup_on_existing": this is conversation about an already-reported issue. Use search_issues to find the best match; include its id in evidence.related_issues; set summary/reasoning briefly.
-- "chatter": casual mention with no report ("lol @Pokedex is broken"). Do NOT create an issue.
-- "question_to_bot": user is asking Pokedex something directly ("@Pokedex what do you do?"). Reply with a short help message pointing to /help. Do NOT create an issue.
+- "followup_on_existing": this is conversation about an already-reported issue. Use search_issues to find a match. Include the returned ID in evidence.related_issues.
+- "chatter": casual mention with no report or question.
+- "question_to_bot": the user asks how to use Pokedex. The bot will send its help message.
 
 ## Output
-Return ONLY valid JSON matching:
-{
-  "priority": one of [${priorities.map(p => `"${p}"`).join(', ')}],
-  "category": one of [${categories.map(c => `"${c}"`).join(', ')}],
-  "target": "poke_product" | "pokedex_bot",
-  "summary": "one-line summary",
-  "reasoning": "why this classification",
-  "follow_up": "a question to ask the reporter, or null",
-  "evidence": {
-    "screenshot_text": "extracted text, or null",
-    "related_issues": ["issueId", ...] | null,
-    "active_incident": "name of active incident from get_poke_status, or null"
-  },
-  "capability_gap": { "title": "short", "detail": "1 sentence" } | null,
-  "mentionType": "new_issue" | "followup_on_existing" | "chatter" | "question_to_bot" | null
-}`;
+Return a JSON object. Use null for missing optional fields.
+- priority must be one of ${priorities.join(', ')}.
+- category must be one of ${categories.join(', ')}.
+- Include target, a one-line summary and brief reasoning based on the report.
+- follow_up is a single question if more information is needed.
+- evidence can include screenshot_text, related_issues (only IDs returned by search_issues), and active_incident (only from get_poke_status).
+- capability_gap can contain a short title and a one-sentence detail.
+- For mentions, include mentionType as described above.`;
 }
 
 function parseClassification(content) {
@@ -63,7 +55,7 @@ function parseClassification(content) {
   if (!validCategories.includes(parsed.category)) parsed.category = 'other';
   if (typeof parsed.summary !== 'string' || !parsed.summary.trim()) return null;
   parsed.reasoning = typeof parsed.reasoning === 'string' ? parsed.reasoning : '';
-  parsed.follow_up = typeof parsed.follow_up === 'string' ? parsed.follow_up : null;
+  parsed.follow_up = typeof parsed.follow_up === 'string' ? parsed.follow_up.trim() || null : null;
   if (!parsed.evidence || typeof parsed.evidence !== 'object' || Array.isArray(parsed.evidence)) parsed.evidence = {};
   parsed.evidence.screenshot_text = parsed.evidence.screenshot_text || null;
   parsed.evidence.related_issues = Array.isArray(parsed.evidence.related_issues)
@@ -84,7 +76,7 @@ function fallbackClassification(text, reason, meta = { toolCallsMade: 0, duratio
     category: 'other',
     target: 'poke_product',
     summary: String(text || '').slice(0, 100),
-    reasoning: `Agent fallback: ${reason}`,
+    reasoning: 'Automatic classification was unavailable.',
     follow_up: null,
     evidence: { screenshot_text: null, related_issues: null, active_incident: null },
     capability_gap: null,
@@ -105,7 +97,8 @@ async function triageIssue({ text, images = [], ctx, openrouter, parentMessage =
   const userContent = triggerLine + baseContent;
 
   const messages = [
-    { role: 'system', content: buildSystemPrompt() },
+    { role: 'system', content: buildSystemPrompt() + (triggerHint === 'suggestion'
+      ? '\nThe suggestion reaction marked this message as a proposed change.' : '') },
     { role: 'user', content: userContent },
   ];
 

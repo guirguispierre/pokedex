@@ -221,3 +221,14 @@ test('the dispatcher checks declared permissions before command execution or aut
   assert.equal(execute.mock.callCount(), 1);
   assert.equal(complete.mock.callCount(), 1);
 });
+
+test('a local duplicate can be filed separately without a model key', async t => {
+  delete process.env.OPENROUTER_API_KEY;
+  t.mock.method(firestore, 'isEnabled', () => true);
+  const file = t.mock.method(pipeline, 'processIssueForced', async () => 'saved');
+  const click = button(t, 'dupe_new_42');
+  click.message.channel = { messages: { fetch: async id => ({ id, content: 'Missing events' }) } };
+  await handleInteraction(click, commands);
+  assert.equal(file.mock.callCount(), 1);
+  assert.match(click.editReply.mock.calls[0].arguments[0].embeds[0].data.description, /separate issue/);
+});

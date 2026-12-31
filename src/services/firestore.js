@@ -59,26 +59,49 @@ async function isDuplicate(messageId) {
   return !snapshot.empty;
 }
 
-async function allocateIssueNumber(database = db) {
+async function reserveIssueNumbers(database, tx, count) {
   const ref = database.collection('counters').doc('issues');
-  return database.runTransaction(async (tx) => {
-    const snap = await tx.get(ref);
-    const current = snap.exists ? (snap.data().next ?? 0) : 0;
-    const next = current + 1;
-    tx.set(ref, { next });
-    return next;
-  });
+  const snap = await tx.get(ref);
+  const current = snap.exists ? (snap.data().next ?? 0) : 0;
+  tx.set(ref, { next: current + count });
+  return current + 1;
+}
+
+function allocateIssueNumber(database = db) {
+  return database.runTransaction(tx => reserveIssueNumbers(database, tx, 1));
+}
+
+function newIssue(data, number) {
+  return { ...data, number, status: 'open', createdAt: admin.firestore.FieldValue.serverTimestamp() };
 }
 
 async function saveIssue(issueData) {
   const number = await allocateIssueNumber();
-  const docRef = await db.collection('issues').add({
-    ...issueData,
-    number,
-    status: 'open',
-    createdAt: admin.firestore.FieldValue.serverTimestamp(),
-  });
+  const docRef = await db.collection('issues').add(newIssue(issueData, number));
   return docRef.id;
+}
+
+// Commit the parent and any split tickets together. A retry that sees filedAt
+// must not create another set of children or send a second receipt.
+function commitIssueFiling(issueId, fields, children) {
+  const issues = db.collection('issues');
+  const parent = issues.doc(issueId);
+  return db.runTransaction(async tx => {
+    const snapshot = await tx.get(parent);
+    if (!snapshot.exists) throw new Error('Could not find the report to file');
+    const issue = snapshot.data();
+    if (issue.filedAt || issue.mergedInto || ['closed', 'deleted', 'resolved', 'fixed', 'wontfix'].includes(issue.status)) return null;
+
+    const first = children.length ? await reserveIssueNumbers(db, tx, children.length) : null;
+    const saved = children.map((child, index) => {
+      const ref = issues.doc();
+      const data = newIssue(child, first + index);
+      tx.create(ref, data);
+      return { ...data, id: ref.id };
+    });
+    tx.update(parent, fields);
+    return { number: issue.number, children: saved };
+  });
 }
 
 async function getIssuesSince(since) {
@@ -183,6 +206,9 @@ function importForumContext(issueId, {
       reporterIds: mergeReporters(issue.reporterIds || [], reporters),
       threadContext: [...context, ...added],
     };
+    if (issue.source === 'recovered' && issue.threadId && !issue.originalThreadId) {
+      patch.originalThreadId = issue.threadId;
+    }
     if (attachments?.length) {
       const byUrl = new Map((issue.attachments || []).map(file => [file.url, file]));
       for (const file of attachments) byUrl.set(file.url, file);
@@ -703,6 +729,7 @@ module.exports = {
   isDuplicate: gate(isDuplicate, false),
   allocateIssueNumber: gate(allocateIssueNumber, () => ++localIssueNumber, { allowExplicitDb: true }),
   saveIssue: gate(saveIssue, localIssueId),
+  commitIssueFiling: gate(commitIssueFiling, null),
   getIssuesSince: gate(getIssuesSince, emptyArray),
   getAllConfigOverrides: gate(getAllConfigOverrides, emptyObject),
   setConfigOverride: gate(setConfigOverride),

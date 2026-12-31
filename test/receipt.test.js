@@ -13,11 +13,11 @@ describe('buildReceipt', () => {
   test('renders the fixed template with the ticket number', () => {
     const out = buildReceipt([1234], fields);
     assert.match(out, /Filed as #1234\./);
-    assert.match(out, /- Issue: Calendar events not syncing/);
-    assert.match(out, /- Expected: New Google Calendar events appear in Poke/);
-    assert.match(out, /- Actual: Events created today never show up/);
-    assert.match(out, /- Scope: Every event since this morning/);
-    assert.match(out, /Expected response:/);
+    assert.match(out, /- \*\*Issue\*\* Calendar events not syncing/);
+    assert.match(out, /- \*\*Expected\*\* New Google Calendar events appear in Poke/);
+    assert.match(out, /- \*\*Actual\*\* Events created today never show up/);
+    assert.match(out, /- \*\*Scope\*\* Every event since this morning/);
+    assert.doesNotMatch(out, /will follow up|Expected response/);
   });
 
   test('lists multiple ticket numbers when a report is split', () => {
@@ -25,8 +25,8 @@ describe('buildReceipt', () => {
     assert.match(out, /#1234 and #1235/);
   });
 
-  test('uses a placeholder for missing fields', () => {
+  test('omits missing fields', () => {
     const out = buildReceipt([1], { summary: 's' });
-    assert.match(out, /- Expected: \(not provided\)/);
+    assert.equal(out, 'Filed as #1.\n- **Issue** s');
   });
 });

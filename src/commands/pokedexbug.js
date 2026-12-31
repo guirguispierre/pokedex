@@ -23,7 +23,7 @@ const CATEGORY_CHOICES = [
 
 const commandData = new SlashCommandBuilder()
   .setName('pokedexbug')
-  .setDescription('Report a bug with Pokedex — sent to the engineering triage channel')
+  .setDescription('Report a problem with Pokedex itself')
   .addStringOption(opt =>
     opt.setName('title')
       .setDescription('Short summary of the bug (1-2 sentences)')
@@ -109,8 +109,8 @@ async function execute(interaction) {
     console.error('pokedexbug: failed to post triage embed', err);
   }
 
-  const status = sent ? ' and sent to engineering triage' : '';
-  await interaction.editReply(`Thanks — bug report saved as \`${issueId}\`${status}.`);
+  const status = sent ? ' I also posted it in the private triage channel.' : '';
+  await interaction.editReply(`I saved your bug report as \`${issueId}\`.${status}`);
 }
 
 module.exports = { data: commandData, requiresFirebase: true, execute };

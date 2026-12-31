@@ -29,6 +29,11 @@ function apiAuth(env) {
   };
 }
 
+function requireStorage(req, res, next) {
+  if (!firestore.isEnabled()) return res.status(503).json({ error: 'Dashboard data is unavailable.' });
+  next();
+}
+
 function createDashboard(env) {
   const app = express();
   app.disable('x-powered-by');
@@ -53,8 +58,7 @@ function createDashboard(env) {
   // Serve static frontend
   app.use(express.static(path.join(__dirname, 'public')));
 
-  // API: Get all recipes (public — no auth required)
-  app.get('/api/recipes', async (req, res) => {
+  app.get('/api/recipes', requireStorage, async (req, res) => {
     try {
       const { tag, source, search, limit } = req.query;
       if ([tag, source, search].some(Array.isArray)) {
@@ -70,12 +74,14 @@ function createDashboard(env) {
   });
 
   // Apply auth to all remaining API routes (rate limiting is global)
-  app.use('/api', apiAuth(env));
+  app.use('/api', apiAuth(env), requireStorage);
 
-  // API: Get all issues
   app.get('/api/issues', async (req, res) => {
     try {
       const { status, priority, category, limit: limitParam } = req.query;
+      if ([status, priority, category].some(Array.isArray)) {
+        return res.status(400).json({ error: 'Specify each issue filter only once' });
+      }
       let issues = await firestore.getAllIssues(queryLimit(limitParam, 100));
 
       if (status) issues = issues.filter(i => i.status === status);

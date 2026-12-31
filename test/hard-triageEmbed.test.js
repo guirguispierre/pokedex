@@ -6,12 +6,12 @@ const { buildIssueEmbed } = require('../src/services/triage');
 
 describe('buildIssueEmbed — title composition', () => {
   test('number AND pokedex_bot target compose in the documented order', () => {
-    // Order: #N — [Pokedex self] summary
+    // Order: #N — [Pokedex bot] summary
     const embed = buildIssueEmbed(
       { summary: 'bot broke', number: 42, target: 'pokedex_bot' },
       'id',
     );
-    assert.equal(embed.data.title, '#42 — [Pokedex self] bot broke');
+    assert.equal(embed.data.title, '#42 — [Pokedex bot] bot broke');
   });
 
   test('only-number title prefix is exactly "#<n> — "', () => {
@@ -34,9 +34,9 @@ describe('buildIssueEmbed — title composition', () => {
     }
   });
 
-  test('missing summary falls back to "(no summary)" but still gets the # prefix', () => {
+  test('missing summary falls back to "Issue report" but still gets the # prefix', () => {
     const embed = buildIssueEmbed({ number: 99 }, 'id');
-    assert.equal(embed.data.title, '#99 — (no summary)');
+    assert.equal(embed.data.title, '#99 — Issue report');
   });
 
   test('color matches the priority palette', () => {

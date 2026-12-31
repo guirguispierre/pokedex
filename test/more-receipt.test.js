@@ -35,12 +35,9 @@ describe('numberList — list arity', () => {
 });
 
 describe('buildReceipt — content shape', () => {
-  test('all missing fields render as "(not provided)"', () => {
-    const out = buildReceipt([7], {});
-    assert.match(out, /- Issue: \(not provided\)/);
-    assert.match(out, /- Expected: \(not provided\)/);
-    assert.match(out, /- Actual: \(not provided\)/);
-    assert.match(out, /- Scope: \(not provided\)/);
+  test('missing details do not produce empty labels or placeholders', () => {
+    assert.equal(buildReceipt([7], {}), 'Filed as #7.');
+    assert.equal(buildReceipt([7], { actual: ' ', summary: {}, expected: false }), 'Filed as #7.');
   });
 
   test('preserves multi-line / markdown content in fields', () => {
@@ -54,9 +51,10 @@ describe('buildReceipt — content shape', () => {
     assert.match(out, /\*emphasized\* and `code`/);
   });
 
-  test('contains the structured outro line', () => {
-    const out = buildReceipt([1], {});
-    assert.match(out, /Expected response: a human will follow up\./);
+  test('invalid ticket values never appear as IDs or promises about follow-up', () => {
+    for (const number of [null, undefined, NaN, Infinity, 1.2, -1, 'ticket']) {
+      assert.equal(buildReceipt([number]), 'Report filed. Ticket number unavailable.');
+    }
   });
 
   test('with empty numbers array does NOT produce "undefined" in output', () => {
@@ -64,10 +62,12 @@ describe('buildReceipt — content shape', () => {
     assert.doesNotMatch(out, /undefined/, 'receipt must never leak "undefined" to users');
   });
 
-  test('field with very long content is preserved verbatim (caller may truncate later)', () => {
+  test('overlong content fits a Discord message and preserves ticket numbers', () => {
     const huge = 'x'.repeat(5000);
     const out = buildReceipt([1], { summary: huge });
-    assert.ok(out.includes(huge), 'receipt builder is not the place to truncate');
+    assert.equal(out.length, 2000);
+    assert.ok(out.startsWith('Filed as #1.'));
+    assert.ok(out.endsWith('…'));
   });
 });
 

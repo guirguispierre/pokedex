@@ -7,11 +7,16 @@ const commandData = new SlashCommandBuilder()
 async function execute(interaction) {
   await interaction.deferReply();
   const guild = interaction.guild;
-  await guild.members.fetch().catch(() => {});
-
+  let members = guild.members.cache;
+  if (members.size < guild.memberCount) {
+    members = await guild.members.fetch().catch(() => members);
+  }
   const totalMembers = guild.memberCount;
-  const humans = guild.members.cache.filter(m => !m.user.bot).size;
-  const bots = guild.members.cache.filter(m => m.user.bot).size;
+  const bots = members.filter(m => m.user.bot).size;
+  const humans = totalMembers - bots;
+  const breakdown = members.size === totalMembers
+    ? `${humans} human${humans === 1 ? '' : 's'} · ${bots} bot${bots === 1 ? '' : 's'}`
+    : 'Member breakdown unavailable';
 
   const textChannels = guild.channels.cache.filter(c => c.type === ChannelType.GuildText).size;
   const voiceChannels = guild.channels.cache.filter(c => c.type === ChannelType.GuildVoice).size;
@@ -23,20 +28,20 @@ async function execute(interaction) {
   const stickers = guild.stickers.cache.size;
 
   const boostLevel = guild.premiumTier;
-  const boosts = guild.premiumSubscriptionCount || 0;
+  const boosts = guild.premiumSubscriptionCount;
 
   const created = Math.floor(guild.createdTimestamp / 1000);
 
   const embed = new EmbedBuilder()
     .setTitle(guild.name)
-    .setThumbnail(guild.iconURL({ dynamic: true, size: 256 }))
+    .setThumbnail(guild.iconURL({ size: 256 }))
     .setColor(0x5865f2)
     .addFields(
-      { name: '👥 Members', value: `**${totalMembers}** total\n${humans} humans · ${bots} bots`, inline: true },
-      { name: '💬 Channels', value: `${textChannels} text · ${voiceChannels} voice\n${categories} categories · ${threads} threads`, inline: true },
+      { name: '👥 Members', value: `**${totalMembers}** total\n${breakdown}`, inline: true },
+      { name: '💬 Channels', value: `${textChannels} text · ${voiceChannels} voice\n${categories} categories · ${threads} cached threads`, inline: true },
       { name: '🎭 Roles', value: `${roles}`, inline: true },
       { name: '😀 Emojis & Stickers', value: `${emojis} emojis · ${stickers} stickers`, inline: true },
-      { name: '🚀 Boosts', value: `Level ${boostLevel} (${boosts} boosts)`, inline: true },
+      { name: '🚀 Boosts', value: boosts == null ? `Level ${boostLevel}` : `Level ${boostLevel} (${boosts} boosts)`, inline: true },
       { name: '👑 Owner', value: `<@${guild.ownerId}>`, inline: true },
       { name: '📅 Created', value: `<t:${created}:D> (<t:${created}:R>)`, inline: false },
     )

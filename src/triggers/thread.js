@@ -1,3 +1,4 @@
+const { ChannelType } = require('discord.js');
 const firestore = require('../services/firestore');
 const agentTriage = require('../services/agentTriage');
 const { getConfig } = require('../config/config');
@@ -6,13 +7,44 @@ const { fetchChannelMessages } = require('../utils/channelMessages');
 const { decideThreadAction } = require('../services/threadDecision');
 const { detectFrustration } = require('../services/frustration');
 const { resolveAuthorRole } = require('../services/authorRole');
-const { buildTurnCapNotice } = require('../services/receipt');
+const { IDENTITY_DISCLOSURE, buildTurnCapNotice } = require('../services/receipt');
 
-// Debounce map — wait a bit in case the user sends multiple messages quickly
+const starters = new Map();
+const evaluations = new Map();
 const pendingUpdates = new Map();
 const DEBOUNCE_MS = 5000;
 
-const IDENTITY_DISCLOSURE = "I'm pokedex, an automated bot that collects bug details for the engineering team. I'm not support — I'll ask 1–3 quick questions, then file your report. A human follows up from there.";
+function isFeedbackThread(thread) {
+  if (thread.parent?.type !== ChannelType.GuildForum) return false;
+  const forum = getConfig('feedback_forum') || 'feedback';
+  return thread.parent.id === forum || thread.parent.name.toLowerCase() === forum.toLowerCase();
+}
+
+// Serialize model decisions per thread. The next job must still run after a failed evaluation.
+function queueEvaluation(threadId, run) {
+  const previous = evaluations.get(threadId) || Promise.resolve();
+  const task = previous.then(run, run).finally(() => {
+    if (evaluations.get(threadId) === task) evaluations.delete(threadId);
+  });
+  evaluations.set(threadId, task);
+  return task;
+}
+
+function runForumStarter(threadId, run) {
+  if (!starters.has(threadId)) {
+    const task = queueEvaluation(threadId, run).finally(() => starters.delete(threadId));
+    starters.set(threadId, task);
+  }
+  return starters.get(threadId);
+}
+
+function excluded(message, issue) {
+  return issue.excludedMessageIds?.includes(message.id) || issue.excludeModeUserIds?.includes(message.author.id);
+}
+
+function isOriginalThread(thread, issue) {
+  return issue.channelId === thread.id || issue.messageId === thread.id || issue.originalThreadId === thread.id;
+}
 
 // Rate-limit state: per-thread reply timestamps
 const replyHistory = new Map(); // threadId -> [timestamps]
@@ -37,16 +69,14 @@ async function runThreadDecision({ role, issue, issueId, frustration, evaluation
   switch (decision.action) {
     case 'file': {
       const fileSender = deps.fileSend || deps.send;
-      if (!issue.identityDisclosed) {
-        await deps.firestore.setIdentityDisclosed(issueId);
-        if (fileSender) await fileSender(IDENTITY_DISCLOSURE);
-      }
-      // Tell the reporter the question loop is over and where to add more later.
-      // Only fires when the loop stopped because we hit the question cap — other
-      // file reasons (sufficient info, frustration, model decision) get the
-      // structured receipt by itself.
-      if (decision.reason === 'turn-cap' && fileSender) {
-        await fileSender(buildTurnCapNotice());
+      try {
+        if (!issue.identityDisclosed && fileSender && await fileSender(IDENTITY_DISCLOSURE) !== false) {
+          await deps.firestore.setIdentityDisclosed(issueId);
+        }
+        if (decision.reason === 'turn-cap' && fileSender) await fileSender(buildTurnCapNotice());
+      } catch (err) {
+        // Delivery of the introduction or notice must not prevent saving the report.
+        console.error('Could not post the filing notice:', err.message);
       }
       await deps.fileIssue(deps.guild, issue, issueId, evaluation, { thread: { send: fileSender }, firestore: deps.firestore });
       return decision;
@@ -92,9 +122,8 @@ async function describeScreenshots(message, issue, history) {
 async function evaluateThread(message, issueId) {
   const thread = message.channel;
   const issue = await firestore.getIssueByThreadId(thread.id);
-  if (issue?.id !== issueId || issue.initialProcessing) return;
-  const role = resolveAuthorRole(message, issue);
-  if (role !== 'OP') return;
+  if (issue?.id !== issueId || issue.initialProcessing || excluded(message, issue)) return;
+  if (resolveAuthorRole(message, issue) !== 'OP') return;
 
   const startedAt = new Date().toISOString();
   const messages = await fetchChannelMessages(thread, 500);
@@ -106,42 +135,59 @@ async function evaluateThread(message, issueId) {
   // A merged ticket can include notes from other threads. Use only this thread's reporter messages.
   const threadContext = history.filter(m => m.role === 'OP').map(m => ({ text: m.content }));
   const report = { ...issue, threadContext };
-  if (issue.channelId !== thread.id && issue.messageId !== thread.id) {
+  if (!isOriginalThread(thread, issue)) {
     report.text = threadContext.find(entry => entry.text)?.text || message.content;
     report.summary = report.text?.slice(0, 100) || 'Follow-up report';
   }
   const { text, summary, category, priority } = report;
   const evaluation = await context.evaluateContext({ text, summary, category, priority }, history, hint);
-
-  if (context.shouldAutoResolve(evaluation, message.author.id, issue.reporterId)) {
-    await context.processConversationResponse(message, issue, issueId, evaluation);
-  } else {
-    const updatedIssue = await context.processEvaluation(message.guild, report, issueId, evaluation);
-    const send = content => thread.send(typeof content === 'string' ? { content } : content);
-    await runThreadDecision({
-      role, issue: updatedIssue, issueId, evaluation,
-      frustration: detectFrustration(message.content),
-      deps: {
-        guild: message.guild,
-        firestore,
-        fileIssue: context.fileIssue,
-        send: content => canBotReplyInThread(thread.id) && send(content),
-        fileSend: send,
-        react: emoji => message.react(emoji),
-      },
-    });
-  }
+  await applyThreadEvaluation(message, report, evaluation);
 
   // Screenshots sent while evaluating belong to the next batch.
   await firestore.setIssueLastEvaluatedAt(issueId, startedAt);
 }
 
+async function applyThreadEvaluation(message, issue, evaluation) {
+  const role = resolveAuthorRole(message, issue);
+  if (role !== 'OP') return;
+  // A merged forum post can contribute context without filing or closing the other ticket.
+  if (message.channel.parent?.type === ChannelType.GuildForum && !isOriginalThread(message.channel, issue)) {
+    if (evaluation.shouldFile || evaluation.resolved || issue.filedAt) return;
+    return context.processConversationResponse(message, issue, issue.id, evaluation, {
+      canReply: () => canBotReplyInThread(message.channel.id),
+    });
+  }
+  if (context.shouldAutoResolve(evaluation, message.author.id, issue.reporterId)) {
+    return context.processConversationResponse(message, issue, issue.id, evaluation);
+  }
+
+  const updatedIssue = await context.processEvaluation(message.guild, issue, issue.id, evaluation);
+  const send = content => message.channel.send(typeof content === 'string' ? { content } : content);
+  return runThreadDecision({
+    role, issue: updatedIssue, issueId: issue.id, evaluation,
+    frustration: detectFrustration(message.content),
+    deps: {
+      guild: message.guild,
+      firestore,
+      fileIssue: context.fileIssue,
+      send: content => canBotReplyInThread(message.channel.id) && send(content),
+      fileSend: send,
+      react: emoji => message.react(emoji),
+    },
+  });
+}
+
 async function handleThreadMessage(message) {
-  if (!message.channel.isThread()) return false;
-  const issue = await firestore.getIssueByThreadId(message.channel.id);
+  const thread = message.channel;
+  if (!thread.isThread()) return false;
+  // Discord also emits messageCreate for the starter handled by threadCreate.
+  if (message.id === thread.id && isFeedbackThread(thread)) return true;
+  // The starter can merge into another ticket. Resolve the final owner only after it settles.
+  const starter = starters.get(thread.id);
+  if (starter) await starter.catch(() => {}); // The threadCreate handler reports failures.
+  const issue = await firestore.getIssueByThreadId(thread.id);
   if (!issue) return false;
-  if (issue.initialProcessing || issue.excludedMessageIds?.includes(message.id)
-      || issue.excludeModeUserIds?.includes(message.author.id)) return true;
+  if (message.id === issue.messageId || excluded(message, issue)) return true;
 
   const text = message.content?.trim();
   if (text) {
@@ -152,16 +198,21 @@ async function handleThreadMessage(message) {
   }
 
   // Bystander messages are recorded without cancelling the reporter's pending evaluation.
-  if (resolveAuthorRole(message, issue) !== 'OP') return true;
-  clearTimeout(pendingUpdates.get(issue.id));
-  pendingUpdates.set(issue.id, setTimeout(() => {
-    pendingUpdates.delete(issue.id);
-    evaluateThread(message, issue.id).catch(err => console.error('Error processing thread context update:', err));
-  }, DEBOUNCE_MS));
+  if (issue.initialProcessing || resolveAuthorRole(message, issue) !== 'OP') return true;
+  clearTimeout(pendingUpdates.get(thread.id));
+  const timer = setTimeout(() => {
+    queueEvaluation(thread.id, () => {
+      // A newer reply may have arrived while this job waited behind an evaluation.
+      if (pendingUpdates.get(thread.id) !== timer) return;
+      pendingUpdates.delete(thread.id);
+      return evaluateThread(message, issue.id);
+    }).catch(err => console.error('Error processing thread context update:', err));
+  }, DEBOUNCE_MS);
+  pendingUpdates.set(thread.id, timer);
   return true;
 }
 
 module.exports = {
-  handleThreadMessage, canBotReplyInThread, _reset,
+  handleThreadMessage, applyThreadEvaluation, isFeedbackThread, runForumStarter, canBotReplyInThread, _reset,
   shouldAutoResolve: context.shouldAutoResolve, runThreadDecision, IDENTITY_DISCLOSURE,
 };

@@ -3,10 +3,12 @@ const MAX_QUEUE_SIZE = 50;
 const queue = [];
 let processing = false;
 
-function enqueue(fn) {
+function enqueue(message, fn) {
   if (queue.length >= MAX_QUEUE_SIZE) {
-    queue.shift();
-    console.warn(`Issue queue full (${MAX_QUEUE_SIZE}). Dropped oldest item.`);
+    return message.reply({
+      content: 'The report queue is full. This report was not saved. Please try again in a few minutes.',
+      allowedMentions: { parse: [], repliedUser: false },
+    });
   }
   queue.push(fn);
   processNext();
