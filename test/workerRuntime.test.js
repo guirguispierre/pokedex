@@ -1,5 +1,6 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
+const { setImmediate: nextTick } = require('node:timers/promises');
 const { EventEmitter, once } = require('node:events');
 const { installShutdown } = require('../src/utils/shutdown');
 const { startDashboard } = require('../src/dashboard/server');
@@ -17,7 +18,7 @@ test('dashboard preserves local default and honors an explicit port on Heroku', 
       assert.equal(server.address().address, '127.0.0.1');
       assert.equal(env.DYNO ? server.address().port > 0 : server.address().port === 3000, true);
     } finally {
-      await new Promise(resolve => server.close(resolve));
+      await new Promise(resolve => { server.close(resolve); });
     }
   }
 });
@@ -30,7 +31,7 @@ test('dashboard listen errors do not crash the worker', async () => {
     const [error] = await once(second, 'error');
     assert.equal(error.code, 'EADDRINUSE');
   } finally {
-    await new Promise(resolve => first.close(resolve));
+    await new Promise(resolve => { first.close(resolve); });
   }
 });
 
@@ -41,7 +42,7 @@ test('shutdown destroys Discord once and exits cleanly for restart signals', asy
   installShutdown({ destroy: async () => { destroyed++; } }, { signals, exit: code => exits.push(code) });
   signals.emit('SIGTERM');
   signals.emit('SIGINT');
-  await new Promise(resolve => setImmediate(resolve));
+  await nextTick();
   assert.equal(destroyed, 1);
   assert.deepEqual(exits, [0]);
 });
@@ -51,6 +52,6 @@ test('shutdown exits with failure if Discord cleanup fails', async () => {
   const exits = [];
   installShutdown({ destroy: async () => { throw new Error('test'); } }, { signals, exit: code => exits.push(code) });
   signals.emit('SIGTERM');
-  await new Promise(resolve => setImmediate(resolve));
+  await nextTick();
   assert.deepEqual(exits, [1]);
 });

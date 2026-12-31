@@ -1,65 +1,40 @@
-const { evaluateIssueContext } = require('./openrouter');
-const { classifyIssue } = require('./openrouter');
+const { evaluateIssueContext: evaluateContext, classifyIssue, buildTranscript } = require('./openrouter');
 const firestore = require('./firestore');
 const { buildIssueEmbed, findTriageChannel, postIssueEmbed } = require('./triage');
 const { resolveAuthorRole } = require('./authorRole');
 const { buildReceipt } = require('./receipt');
-
-async function evaluateContext(issue, conversationHistory, extraHint) {
-  return evaluateIssueContext(issue, conversationHistory, extraHint);
-}
+const { refreshTriageEmbedForIssue: updateContextBadge, resolveTriageChannel } = require('./addContext');
 
 async function processEvaluation(guild, issue, issueId, evaluation) {
-  // Update triage embed if there's new context to show
-  if (evaluation.triageUpdate && issue.triageMessageId) {
-    const triageChannel = findTriageChannel(guild, issue.target);
-    if (triageChannel) {
-      try {
-        const triageMsg = await triageChannel.messages.fetch(issue.triageMessageId);
-        const embed = buildIssueEmbed(issue, issueId);
-        embed.addFields({ name: '💬 Context Update', value: evaluation.triageUpdate.slice(0, 1024) });
-        embed.setTimestamp();
-        await triageMsg.edit({ embeds: [embed] });
-      } catch {
-        // Triage message may have been deleted
-      }
+  const updated = { ...issue };
+  if (evaluation.reclassify) {
+    const additionalInfo = (issue.threadContext || []).map(c => c.text).join('\n');
+    const fullContext = `Original report: ${issue.text}\n\nAdditional information:\n${additionalInfo}`;
+    const classification = await classifyIssue(fullContext);
+    // A provider failure should not overwrite an existing classification.
+    if (classification.priority !== 'unclassified') {
+      await firestore.updateIssueClassification(issueId, classification);
+      const { priority, category, summary, reasoning } = classification;
+      const moved = await maybeMoveTriageEmbedAcrossChannels(guild, issue, classification, issueId);
+      Object.assign(updated, { priority, category, summary, reasoning }, moved);
     }
   }
 
-  // Reclassify if needed
-  if (evaluation.reclassify) {
-    const threadContext = issue.threadContext || [];
-    const additionalInfo = threadContext.map(c => c.text).join('\n');
-    const fullContext = `Original report: ${issue.text}\n\nAdditional information:\n${additionalInfo}`;
-    const newClassification = await classifyIssue(fullContext);
-    await firestore.updateIssueClassification(issueId, newClassification);
-    // Move triage embed to new channel if target flipped (I4)
-    await maybeMoveTriageEmbedAcrossChannels(guild, issue, newClassification, issueId);
+  const completed = evaluation.complete && !issue.contextComplete;
+  if (completed) {
+    const fields = { contextComplete: true, contextCompletedAt: new Date().toISOString() };
+    await firestore.updateIssueFields(issueId, fields);
+    Object.assign(updated, fields);
   }
 
-  // Mark context complete
-  if (evaluation.complete && !issue.contextComplete) {
-    await firestore.updateIssueFields(issueId, {
-      contextComplete: true,
-      contextCompletedAt: new Date().toISOString(),
-    });
-    await updateContextBadge(guild, { ...issue, contextComplete: true }, issueId);
+  // Apply badge, classification and context text in a single edit.
+  if (completed || evaluation.triageUpdate || evaluation.reclassify) {
+    const field = evaluation.triageUpdate
+      ? { name: '💬 Context Update', value: evaluation.triageUpdate.slice(0, 1024) }
+      : null;
+    await updateContextBadge(guild, updated, issueId, { field });
   }
-}
-
-async function updateContextBadge(guild, issue, issueId) {
-  if (!issue.triageMessageId) return;
-  const triageChannel = findTriageChannel(guild, issue.target);
-  if (!triageChannel) return;
-
-  try {
-    const triageMsg = await triageChannel.messages.fetch(issue.triageMessageId);
-    const embed = buildIssueEmbed(issue, issueId);
-    embed.setTimestamp();
-    await triageMsg.edit({ embeds: [embed] });
-  } catch {
-    // Triage message may have been deleted
-  }
+  return updated;
 }
 
 function buildConversationHistory(messages, issue = {}) {
@@ -73,13 +48,9 @@ function buildConversationHistory(messages, issue = {}) {
       author: m.author?.username || 'unknown',
       isBot: m.author?.bot || false,
       content: m.content || '',
-      attachments: [...(m.attachments?.values() || [])].map(a => ({ url: a.url, name: a.name })),
+      attachments: [...(m.attachments?.values() || [])].map(a => ({ url: a.url, name: a.name, contentType: a.contentType })),
       createdAt: m.createdAt?.toISOString() || new Date().toISOString(),
     }));
-}
-
-function buildTranscript(history) {
-  return history.map(h => `[${h.role || (h.isBot ? 'BOT' : 'OTHER')}] ${h.content}`).join('\n');
 }
 
 function collectNewImageUrls(messages, sinceIso) {
@@ -88,12 +59,15 @@ function collectNewImageUrls(messages, sinceIso) {
   for (const m of messages) {
     const createdAt = m.createdAt?.getTime?.() || Date.parse(m.createdAt) || 0;
     if (createdAt <= cutoff) continue;
-    const atts = m.attachments ? (m.attachments.values ? Array.from(m.attachments.values()) : m.attachments) : [];
-    for (const a of atts) {
+    for (const a of m.attachments?.values() || []) {
       if ((a.contentType || '').startsWith('image/') && a.url) urls.push(a.url);
     }
   }
   return urls;
+}
+
+function shouldAutoResolve(evaluation, authorId, reporterId) {
+  return evaluation?.resolved === true && Boolean(reporterId) && authorId === reporterId;
 }
 
 /**
@@ -111,11 +85,7 @@ function collectNewImageUrls(messages, sinceIso) {
 async function processConversationResponse(message, issue, issueId, evaluation, options = {}) {
   const canReply = typeof options.canReply === 'function' ? options.canReply : () => true;
 
-  const isReporter = message.author.id === issue.reporterId;
-  const isResolving = evaluation?.resolved && isReporter;
-
-  // Auto-resolve takes precedence over normal responseMode handling.
-  if (isResolving) {
+  if (shouldAutoResolve(evaluation, message.author.id, issue.reporterId)) {
     try {
       await firestore.updateIssueResolution(issueId, {
         resolvedBy: 'reporter',
@@ -123,13 +93,12 @@ async function processConversationResponse(message, issue, issueId, evaluation, 
       });
     } catch (err) {
       console.error('processConversationResponse: updateIssueResolution failed', err.message);
+      return;
     }
     try {
       await message.channel.send({ content: 'Marked as resolved — reply if it comes back.' });
     } catch {}
-    try {
-      await updateContextBadge(message.guild, { ...issue, status: 'resolved' }, issueId);
-    } catch {}
+    await updateContextBadge(message.guild, { ...issue, status: 'resolved' }, issueId);
     return;
   }
 
@@ -154,14 +123,24 @@ async function processConversationResponse(message, issue, issueId, evaluation, 
  */
 async function maybeMoveTriageEmbedAcrossChannels(guild, oldIssue, newClassification, issueId) {
   const oldTarget = oldIssue.target || 'poke_product';
-  const newTarget = newClassification.target || 'poke_product';
+  const newTarget = newClassification.target || oldTarget;
   if (oldTarget === newTarget) return; // No move needed.
 
-  const oldChannel = findTriageChannel(guild, oldTarget);
+  const oldChannel = await resolveTriageChannel(guild, oldIssue);
   const newChannel = findTriageChannel(guild, newTarget);
   if (!oldChannel || !newChannel || oldChannel.id === newChannel.id) return;
 
-  // 1. Edit old embed to a "moved" stub.
+  let moved;
+  try {
+    moved = await postIssueEmbed(guild, { ...oldIssue, ...newClassification }, issueId);
+    if (!moved) return;
+    await firestore.updateIssueFields(issueId, { target: newTarget });
+  } catch (err) {
+    console.error('Could not move triage message:', err.message);
+    return;
+  }
+
+  // Only replace the original once the new message exists.
   if (oldIssue.triageMessageId) {
     try {
       const oldMsg = await oldChannel.messages.fetch(oldIssue.triageMessageId);
@@ -174,21 +153,7 @@ async function maybeMoveTriageEmbedAcrossChannels(guild, oldIssue, newClassifica
       console.error('maybeMoveTriageEmbedAcrossChannels: edit old failed', err.message);
     }
   }
-
-  // 2. Post fresh embed in new channel and update issue with new triageMessageId/triageChannelId.
-  try {
-    const updatedIssueShape = { ...oldIssue, ...newClassification, target: newTarget };
-    const newMessageId = await postIssueEmbed(guild, updatedIssueShape, issueId);
-    if (newMessageId) {
-      await firestore.updateIssueFields(issueId, {
-        target: newTarget,
-        triageMessageId: newMessageId,
-        triageChannelId: newChannel.id,
-      });
-    }
-  } catch (err) {
-    console.error('maybeMoveTriageEmbedAcrossChannels: post new failed', err.message);
-  }
+  return { target: newTarget, triageMessageId: moved, triageChannelId: newChannel.id };
 }
 
 /**
@@ -211,9 +176,9 @@ function buildFilePlan({ issue, evaluation }) {
   const children = bugs.slice(1).map(b => ({
     summary: b.summary,
     text: b.summary,
-    reporterId: issue.reporterId,
-    reporterName: issue.reporterName,
-    target: issue.target,
+    reporterId: issue.reporterId ?? null,
+    reporterName: issue.reporterName ?? null,
+    target: issue.target || 'poke_product',
     splitFromIssueId: issue.id,
     contextComplete: true,
     contextFields: {
@@ -225,8 +190,9 @@ function buildFilePlan({ issue, evaluation }) {
   }));
 
   // Placeholder numbers for receipt rendering (real numbers allocated in fileIssue).
-  const numbers = [primaryNumber, ...children.map((_c, i) => primaryNumber + 1 + i)]
-    .filter(n => typeof n === 'number');
+  const numbers = Number.isFinite(primaryNumber)
+    ? Array.from({ length: children.length + 1 }, (_, i) => primaryNumber + i)
+    : [];
 
   const cf = evaluation.contextFields || {};
   const fields = {
@@ -239,7 +205,7 @@ function buildFilePlan({ issue, evaluation }) {
   return {
     children,
     numbers,
-    receipt: buildReceipt(numbers.length ? numbers : [primaryNumber], fields),
+    receipt: buildReceipt(numbers, fields),
     fields,
   };
 }
@@ -269,43 +235,37 @@ async function fileIssue(guild, issue, issueId, evaluation, deps = {}) {
   for (const child of plan.children) {
     const childId = await fs.saveIssue(child);
     const childDoc = await fs.getIssueById(childId);
-    if (!childDoc || typeof childDoc.number !== 'number') {
+    if (!Number.isFinite(childDoc?.number)) {
       console.warn(`fileIssue: child issue ${childId} created but its number could not be read back; it will be missing from the receipt`);
     }
-    realNumbers.push(childDoc && childDoc.number);
+    realNumbers.push(childDoc?.number);
     // Post a triage embed for the child so split tickets are visible to triage.
     try {
       const childForEmbed = childDoc || child;
-      const childMsgId = await postIssueEmbed(guild, childForEmbed, childId);
-      if (childMsgId) await fs.updateIssueTriageMessageId(childId, childMsgId);
+      await postIssueEmbed(guild, childForEmbed, childId);
     } catch (err) {
       console.error(`fileIssue: failed to post triage embed for child ${childId}:`, err.message);
     }
   }
 
-  // Re-render receipt with actual numbers.
-  const receipt = buildReceipt(realNumbers.filter(n => typeof n === 'number'), plan.fields);
-
-  // Post receipt in the Discord thread.
-  if (deps.thread && typeof deps.thread.send === 'function') {
-    await deps.thread.send({ content: receipt }).catch(err => console.error('fileIssue: failed to post receipt to thread:', err.message));
-  }
-
-  // Mark the primary issue as filed.
+  // Persist the filing before telling the reporter that it succeeded.
   await fs.updateIssueFields(issueId, {
     contextComplete: true,
-    contextFields: evaluation.contextFields,
+    contextFields: evaluation.contextFields || {},
     filedAt: new Date().toISOString(),
   });
 
-  // Refresh the triage embed with the context-complete badge.
-  try {
-    await updateContextBadge(guild, { ...issue, contextComplete: true }, issueId);
-  } catch {
-    // Non-fatal — embed may have been deleted.
+  const receipt = buildReceipt(realNumbers.filter(Number.isFinite), plan.fields);
+  if (deps.thread?.send) {
+    try {
+      await deps.thread.send({ content: receipt });
+    } catch (err) {
+      console.error('Could not post issue receipt:', err.message);
+    }
   }
 
+  await updateContextBadge(guild, { ...issue, contextComplete: true }, issueId);
   return { ok: true, receipt };
 }
 
-module.exports = { evaluateContext, processEvaluation, updateContextBadge, buildConversationHistory, buildTranscript, collectNewImageUrls, processConversationResponse, maybeMoveTriageEmbedAcrossChannels, buildFilePlan, fileIssue };
+module.exports = { shouldAutoResolve, evaluateContext, processEvaluation, updateContextBadge, buildConversationHistory, buildTranscript, collectNewImageUrls, processConversationResponse, maybeMoveTriageEmbedAcrossChannels, buildFilePlan, fileIssue };

@@ -5,8 +5,9 @@ function resolveAuthorRole(message, issue) {
   const authorId = message?.author?.id;
   if (message?.author?.bot) return 'BOT';
 
-  const reporters = new Set([issue?.reporterId, ...(issue?.reporterIds || [])].filter(Boolean));
-  if (authorId && reporters.has(authorId)) return 'OP';
+  // Firestore stores reporter records, while older tickets may contain bare IDs.
+  const reporters = Array.isArray(issue?.reporterIds) ? issue.reporterIds : [];
+  if (authorId && (authorId === issue?.reporterId || reporters.some(r => (r?.id ?? r) === authorId))) return 'OP';
 
   try {
     if (message?.member?.permissions?.has?.(PermissionFlagsBits.ManageMessages)) return 'MOD';

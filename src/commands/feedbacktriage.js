@@ -2,17 +2,12 @@ const { SlashCommandBuilder, EmbedBuilder, ChannelType, PermissionFlagsBits } = 
 const admin = require('firebase-admin');
 const firestore = require('../services/firestore');
 const { classifyIssue } = require('../services/openrouter');
-const { findDuplicate, findDuplicateAI, findDuplicateClustersAI } = require('../services/duplicates');
-const { postIssueEmbed, buildIssueEmbed } = require('../services/triage');
-const { getConfig } = require('../config/config');
-
-const PRIORITY_COLORS = {
-  critical: 0xff0000,
-  high: 0xff8c00,
-  medium: 0xffd700,
-  low: 0x00cc00,
-  unclassified: 0x808080,
-};
+const { mergeIssues } = require('../services/mergeIssues');
+const { findDuplicateClustersAI } = require('../services/duplicates');
+const { postIssueEmbed, priorityColor } = require('../services/triage');
+const { refreshTriageEmbedForIssue } = require('../services/addContext');
+const { collectAttachments, findMatchingIssue } = require('../services/issueIntake');
+const { fetchChannelMessages } = require('../utils/channelMessages');
 
 const commandData = new SlashCommandBuilder()
   .setName('feedback-triage')
@@ -82,51 +77,13 @@ async function executeTriage(interaction) {
 
   await interaction.deferReply();
 
-  // 1. Scrape all messages from the forum thread
-  const { messages, starterMessage, reporters } = await scrapeThread(channel);
-
-  if (!starterMessage) {
+  const result = await processOneThread(interaction.guild, channel, channel.parent, 'feedback-triage');
+  if (result.outcome === 'skipped') {
     return interaction.editReply('Could not fetch the starter message for this forum post.');
   }
-
-  const threadTitle = channel.name;
-  const fullText = buildFullText(threadTitle, starterMessage, messages);
-
-  // Resolve forum tags
-  const availableTags = channel.parent.availableTags || [];
-  const forumTags = (channel.appliedTags || []).map(tagId => {
-    const tag = availableTags.find(t => t.id === tagId);
-    return tag?.name || 'unknown';
-  });
-
-  // 2. Check if this thread already has a linked issue
-  const existingLinked = await firestore.getIssueByThreadId(channel.id);
-  if (existingLinked) {
-    // Already linked — update context and reporter count
-    return handleExistingLinked(interaction, existingLinked, messages, reporters, fullText);
-  }
-
-  // 3. AI classify the feedback
-  const classification = await classifyIssue(fullText);
-
-  // 4. Check for similar existing issues (Jaccard fast → AI accurate)
-  let duplicateMatch = null;
-  try {
-    const openIssues = await firestore.getOpenIssues(100);
-    duplicateMatch = findDuplicate(classification.summary, fullText, openIssues);
-    if (!duplicateMatch) {
-      duplicateMatch = await findDuplicateAI(classification.summary, classification.category, openIssues);
-    }
-  } catch (err) {
-    console.error('Duplicate detection failed during feedback-triage:', err.message);
-  }
-
-  if (duplicateMatch) {
-    return handleDuplicate(interaction, channel, classification, duplicateMatch, reporters, messages, forumTags);
-  }
-
-  // 5. No duplicate — create new issue
-  return handleNewIssue(interaction, channel, starterMessage, classification, reporters, messages, forumTags, fullText);
+  if (result.outcome === 'updated') return replyUpdated(interaction, result);
+  if (result.outcome === 'merged') return replyMerged(interaction, result);
+  return replyCreated(interaction, result);
 }
 
 /**
@@ -146,14 +103,8 @@ async function executeMerge(interaction) {
   await interaction.deferReply();
 
   const targetId = interaction.options.getString('target').trim();
-  const db = admin.firestore();
-
-  // Validate target issue exists
-  const targetDoc = await db.collection('issues').doc(targetId).get();
-  if (!targetDoc.exists) {
-    return interaction.editReply(`Issue \`${targetId}\` not found.`);
-  }
-  const targetData = targetDoc.data();
+  const targetData = await firestore.getIssueById(targetId);
+  if (!targetData) return interaction.editReply(`Issue \`${targetId}\` not found.`);
 
   if (targetData.status === 'closed' || targetData.status === 'merged') {
     return interaction.editReply(`Issue \`${targetId}\` is **${targetData.status}** — pick an open issue to merge into.`);
@@ -166,44 +117,22 @@ async function executeMerge(interaction) {
   }
 
   const threadTitle = channel.name;
-  const fullText = buildFullText(threadTitle, starterMessage, messages);
 
   // Check if this thread already has a linked issue
   const existingLinked = await firestore.getIssueByThreadId(channel.id);
 
-  // Add all reporters from this thread to the target issue
-  let reporterCount = (targetData.reporterIds || []).length;
-  for (const r of reporters) {
-    const result = await firestore.addReporter(targetId, r.id, r.name);
-    if (result) reporterCount = (result.reporterIds || []).length;
+  if (existingLinked?.id === targetId) {
+    return interaction.editReply('This forum post is already linked to the target issue.');
   }
 
-  // Append this thread's conversation as context
-  const humanMessages = messages.filter(m => !m.author.bot && m.content?.trim());
-  const contextSummary = humanMessages.map(m => `${m.author.username}: ${m.content.trim()}`).join('\n');
-  const starterContent = starterMessage.content?.trim() || '';
-
-  // Add the full post content as context
-  const mergeContextText = `[Manual merge from feedback post "${threadTitle}" — ${reporters.length} reporter${reporters.length !== 1 ? 's' : ''}]: ${starterContent}${contextSummary ? '\n' + contextSummary : ''}`;
-  await firestore.appendThreadContext(targetId, mergeContextText.slice(0, 2000));
-
-  // Collect attachments from this thread and merge them
-  const attachments = [];
-  for (const msg of [starterMessage, ...messages]) {
-    for (const att of msg.attachments.values()) {
-      attachments.push({
-        url: att.url,
-        name: att.name,
-        contentType: att.contentType,
-        size: att.size,
-        isImage: att.contentType?.startsWith('image/') || false,
-      });
-    }
-  }
-
-  const updateData = {
-    updatedAt: admin.firestore.FieldValue.serverTimestamp(),
-    mergeHistory: admin.firestore.FieldValue.arrayUnion({
+  const attachments = [starterMessage, ...messages].flatMap(msg => collectAttachments(msg.attachments));
+  const updatedIssue = await firestore.importForumContext(targetId, {
+    threadId: channel.id,
+    previousIssueId: existingLinked?.id,
+    reporters,
+    entries: contextEntries(messages, starterMessage, threadTitle),
+    attachments,
+    mergeRecord: {
       mergedAt: new Date().toISOString(),
       mergedBy: interaction.user.username,
       mergedByUserId: interaction.user.id,
@@ -211,33 +140,10 @@ async function executeMerge(interaction) {
       sourceThreadName: threadTitle,
       reporterCount: reporters.length,
       reason: 'Manual merge via /feedback-triage merge',
-    }),
-  };
-
-  // Merge attachments if any
-  if (attachments.length > 0) {
-    const existingAttachments = targetData.attachments || [];
-    updateData.attachments = [...existingAttachments, ...attachments];
-  }
-
-  await db.collection('issues').doc(targetId).update(updateData);
-
-  // Link this thread to the target issue for auto-tracking
-  await firestore.updateIssueThreadId(targetId, channel.id);
-
-  // If this thread had its own issue, mark it as merged
-  if (existingLinked) {
-    await db.collection('issues').doc(existingLinked.id).update({
-      status: 'merged',
-      mergedInto: targetId,
-      closedBy: interaction.user.id,
-      closedAt: admin.firestore.FieldValue.serverTimestamp(),
-      updatedAt: admin.firestore.FieldValue.serverTimestamp(),
-    });
-  }
-
-  // Refresh the triage embed on the target issue
-  const updatedIssue = await firestore.getIssueById(targetId);
+    },
+  });
+  if (!updatedIssue) return interaction.editReply('The target issue is no longer available.');
+  const reporterCount = updatedIssue.reporterIds.length;
   await refreshTriageEmbed(interaction.guild, updatedIssue, targetId, reporterCount);
 
   const embed = new EmbedBuilder()
@@ -250,7 +156,7 @@ async function executeMerge(interaction) {
     .addFields(
       { name: 'Target Issue', value: `\`${targetId}\`\n${(targetData.summary || 'No summary').slice(0, 200)}` },
       { name: 'This Post', value: threadTitle, inline: true },
-      { name: 'Reporters Added', value: `${reporters.length}`, inline: true },
+      { name: 'Reporters Added', value: `${reporterCount - (targetData.reporterIds?.length || 0)}`, inline: true },
       { name: 'Total Reporters', value: `**${reporterCount}**`, inline: true },
       { name: 'Attachments Added', value: `${attachments.length}`, inline: true },
       { name: 'Merged By', value: interaction.user.username, inline: true },
@@ -383,7 +289,7 @@ async function executeScrape(interaction) {
   for (const thread of toProcess) {
     try {
       const result = await processOneThread(interaction.guild, thread, forumChannel);
-      results.push({ thread, ...result });
+      results.push({ thread, outcome: result.outcome, issueId: result.issueId, summary: result.summary });
       stats[result.outcome]++;
     } catch (err) {
       console.error(`Scrape error on thread ${thread.id} (${thread.name}):`, err.message);
@@ -434,159 +340,85 @@ async function executeScrape(interaction) {
   await interaction.editReply({ embeds: [summaryEmbed] });
 }
 
-/**
- * Process a single forum thread — classify, deduplicate, create or merge.
- * Returns { outcome: 'created'|'merged'|'updated'|'skipped', issueId?, summary? }
- */
-async function processOneThread(guild, thread, forumChannel) {
-  // Scrape messages
-  const { messages, starterMessage, reporters } = await scrapeThread(thread);
+function contextEntries(messages, starter, title) {
+  const entries = messages
+    .filter(msg => !msg.author.bot && msg.content?.trim())
+    .map(msg => ({
+      text: `${msg.author.username}: ${msg.content.trim()}`,
+      sourceMessageId: msg.id,
+      addedAt: msg.createdAt.toISOString(),
+    }));
+  if (starter) {
+    entries.unshift({
+      text: `[Feedback post "${title}"]: ${starter.content?.trim() || ''}`,
+      sourceMessageId: starter.id,
+      addedAt: starter.createdAt.toISOString(),
+    });
+  }
+  return entries;
+}
 
-  if (!starterMessage || (!starterMessage.content?.trim() && messages.length === 0)) {
+async function processOneThread(guild, thread, forumChannel, source = 'feedback-scrape') {
+  const { messages, starterMessage, reporters } = await scrapeThread(thread);
+  const bulk = source === 'feedback-scrape';
+  if (!starterMessage || (bulk && !starterMessage.content?.trim() && !messages.length)) {
     return { outcome: 'skipped', summary: 'Empty thread' };
   }
+  const fullText = buildFullText(thread.name, starterMessage, messages);
+  if (bulk && fullText.length < 20) return { outcome: 'skipped', summary: 'Too short' };
 
-  const threadTitle = thread.name;
-  const fullText = buildFullText(threadTitle, starterMessage, messages);
-
-  // Skip very short content (likely noise)
-  if (fullText.length < 20) {
-    return { outcome: 'skipped', summary: 'Too short' };
-  }
-
-  // Resolve forum tags
-  const availableTags = forumChannel.availableTags || [];
-  const forumTags = (thread.appliedTags || []).map(tagId => {
-    const tag = availableTags.find(t => t.id === tagId);
-    return tag?.name || 'unknown';
-  });
-
-  // Check if already linked to an issue
-  const existingLinked = await firestore.getIssueByThreadId(thread.id);
-  if (existingLinked) {
-    // Update context and reporters on the existing issue
-    let reporterCount = (existingLinked.reporterIds || []).length;
-    for (const r of reporters) {
-      const result = await firestore.addReporter(existingLinked.id, r.id, r.name);
-      if (result) reporterCount = (result.reporterIds || []).length;
-    }
-
-    const existingContextCount = (existingLinked.threadContext || []).length;
-    const humanMessages = messages.filter(m => !m.author.bot && m.content?.trim());
-    const newMessages = humanMessages.slice(existingContextCount);
-    for (const msg of newMessages) {
-      await firestore.appendThreadContext(existingLinked.id, `${msg.author.username}: ${msg.content.trim()}`);
-    }
-
-    const updatedIssue = await firestore.getIssueById(existingLinked.id);
-    await refreshTriageEmbed(guild, updatedIssue, existingLinked.id, reporterCount);
-
-    return { outcome: 'updated', issueId: existingLinked.id, summary: existingLinked.summary };
-  }
-
-  // AI classify
-  const classification = await classifyIssue(fullText);
-
-  // Duplicate check (Jaccard fast → AI accurate)
-  let duplicateMatch = null;
-  try {
-    const openIssues = await firestore.getOpenIssues(100);
-    duplicateMatch = findDuplicate(classification.summary, fullText, openIssues);
-    if (!duplicateMatch) {
-      duplicateMatch = await findDuplicateAI(classification.summary, classification.category, openIssues);
-    }
-  } catch (err) {
-    console.error('Duplicate detection failed during scrape:', err.message);
-  }
-
-  if (duplicateMatch) {
-    // Merge into existing issue
-    const existing = duplicateMatch.issue;
-
-    let reporterCount = (existing.reporterIds || []).length;
-    for (const r of reporters) {
-      const result = await firestore.addReporter(existing.id, r.id, r.name);
-      if (result) reporterCount = (result.reporterIds || []).length;
-    }
-
-    const humanMessages = messages.filter(m => !m.author.bot && m.content?.trim());
-    const contextSummary = humanMessages.map(m => `${m.author.username}: ${m.content.trim()}`).join('\n');
-    if (contextSummary) {
-      await firestore.appendThreadContext(
-        existing.id,
-        `[Scraped from "${threadTitle}" — ${reporters.length} reporter${reporters.length !== 1 ? 's' : ''}]: ${contextSummary.slice(0, 1500)}`
-      );
-    }
-
-    await firestore.updateIssueThreadId(existing.id, thread.id);
-
-    const updatedIssue = await firestore.getIssueById(existing.id);
-    await refreshTriageEmbed(guild, updatedIssue, existing.id, reporterCount);
-
+  const linked = await firestore.getIssueByThreadId(thread.id);
+  const classification = linked ? null : await classifyIssue(fullText);
+  const match = linked ? null : await findMatchingIssue(classification, fullText);
+  const existing = linked || match?.issue;
+  if (existing) {
+    const issue = await firestore.importForumContext(existing.id, {
+      threadId: thread.id,
+      reporters,
+      entries: contextEntries(messages, linked ? null : starterMessage, thread.name),
+    });
+    if (!issue) throw new Error('The linked issue is no longer available.');
+    const reporterCount = issue.reporterIds.length;
+    await refreshTriageEmbed(guild, issue, existing.id, reporterCount);
+    const similarity = match ? Math.round(match.score * 100) : null;
     return {
-      outcome: 'merged',
+      outcome: linked ? 'updated' : 'merged',
       issueId: existing.id,
-      summary: `${Math.round(duplicateMatch.score * 100)}% match → ${(existing.summary || 'Untitled').slice(0, 60)}`,
+      summary: linked ? issue.summary : `${similarity}% match → ${(issue.summary || 'Untitled').slice(0, 60)}`,
+      issue, classification, similarity, reporterCount, contextCount: issue.threadContext?.length || 0,
     };
   }
 
-  // New issue
-  const attachments = [];
-  for (const msg of [starterMessage, ...messages]) {
-    for (const att of msg.attachments.values()) {
-      attachments.push({
-        url: att.url,
-        name: att.name,
-        contentType: att.contentType,
-        size: att.size,
-        isImage: att.contentType?.startsWith('image/') || false,
-      });
-    }
-  }
-
-  const reporterList = reporters.map(r => ({
-    id: r.id,
-    name: r.name,
-    addedAt: new Date().toISOString(),
-  }));
-
+  const attachments = [starterMessage, ...messages].flatMap(msg => collectAttachments(msg.attachments));
+  const tags = new Map((forumChannel.availableTags || []).map(tag => [tag.id, tag.name]));
   const issueData = {
-    source: 'feedback-scrape',
+    source,
     threadId: thread.id,
     channelId: thread.parentId,
     guildId: guild.id,
     messageId: starterMessage.id,
     reporterId: thread.ownerId,
-    reporterName: reporters[0]?.name || 'unknown',
-    reporterIds: reporterList,
+    reporterName: reporters.find(r => r.id === thread.ownerId)?.name || reporters[0]?.name || 'unknown',
+    reporterIds: reporters.map(r => ({ ...r, addedAt: new Date().toISOString() })),
     text: fullText,
-    forumTags,
+    forumTags: (thread.appliedTags || []).map(id => tags.get(id) || 'unknown'),
     priority: classification.priority,
     category: classification.category,
     summary: classification.summary,
     reasoning: classification.reasoning,
-    attachments: attachments.length > 0 ? attachments : null,
+    attachments: attachments.length ? attachments : null,
   };
-
   if (classification.raw) issueData.rawAiResponse = classification.raw;
-
-  const humanMessages = messages.filter(m => !m.author.bot && m.content?.trim());
-  if (humanMessages.length > 0) {
-    issueData.threadContext = humanMessages.map(m => ({
-      text: `${m.author.username}: ${m.content.trim()}`,
-      addedAt: m.createdAt.toISOString(),
-    }));
-  }
+  const replies = contextEntries(messages);
+  if (replies.length) issueData.threadContext = replies;
 
   const issueId = await firestore.saveIssue(issueData);
-
   const savedIssue = await firestore.getIssueById(issueId);
-  const triageMessageId = await postIssueEmbed(guild, savedIssue, issueId);
-  if (triageMessageId) {
-    await firestore.updateIssueTriageMessageId(issueId, triageMessageId);
-  }
-
-  return { outcome: 'created', issueId, summary: classification.summary };
+  await postIssueEmbed(guild, savedIssue, issueId);
+  return {
+    outcome: 'created', issueId, summary: classification.summary, classification,
+    reporterCount: reporters.length, contextCount: replies.length,
+  };
 }
 
 /**
@@ -622,88 +454,22 @@ async function executeReorganize(interaction) {
     });
   }
 
-  // Merge each cluster
   let totalMerged = 0;
   const mergeResults = [];
-
   for (const cluster of clusters) {
-    const canonical = cluster.canonical;
-    let reporterCount = (canonical.reporterIds || []).length;
-
-    for (const dupe of cluster.duplicates) {
-      // Add reporters from duplicate to canonical
-      const dupeReporters = dupe.reporterIds || [];
-      for (const r of dupeReporters) {
-        const result = await firestore.addReporter(canonical.id, r.id, r.name);
-        if (result) reporterCount = (result.reporterIds || []).length;
-      }
-      // If no reporterIds array, add the single reporter
-      if (dupeReporters.length === 0 && dupe.reporterId) {
-        const result = await firestore.addReporter(canonical.id, dupe.reporterId, dupe.reporterName || 'unknown');
-        if (result) reporterCount = (result.reporterIds || []).length;
-      }
-
-      // Append the duplicate's text as context
-      const contextText = `[Merged from duplicate issue ${dupe.id}]: ${(dupe.text || '').slice(0, 1500)}`;
-      await firestore.appendThreadContext(canonical.id, contextText);
-
-      // Merge thread context from duplicate
-      const dupeContext = dupe.threadContext || [];
-      for (const ctx of dupeContext) {
-        await firestore.appendThreadContext(canonical.id, ctx.text);
-      }
-
-      // Merge attachments
-      if (dupe.attachments && dupe.attachments.length > 0) {
-        const canonicalDoc = await firestore.getIssueById(canonical.id);
-        const existingAttachments = canonicalDoc.attachments || [];
-        await firestore.updateIssueFields(canonical.id, {
-          attachments: [...existingAttachments, ...dupe.attachments],
-        });
-      }
-
-      // If duplicate has a threadId, link it to the canonical issue
-      if (dupe.threadId) {
-        await firestore.updateIssueThreadId(canonical.id, dupe.threadId);
-      }
-
-      // Record merge history
-      await firestore.updateIssueFields(canonical.id, {
-        updatedAt: admin.firestore.FieldValue.serverTimestamp(),
-        mergeHistory: admin.firestore.FieldValue.arrayUnion({
-          mergedAt: new Date().toISOString(),
-          mergedBy: interaction.user.username,
-          mergedByUserId: interaction.user.id,
-          sourceIssueId: dupe.id,
-          sourceSummary: (dupe.summary || '').slice(0, 100),
-          reason: `Reorganize: ${cluster.reason}`,
-        }),
-      });
-
-      // Mark duplicate as merged
-      await firestore.updateIssueFields(dupe.id, {
-        status: 'merged',
-        mergedInto: canonical.id,
-        closedBy: interaction.user.id,
-        closedAt: admin.firestore.FieldValue.serverTimestamp(),
-        updatedAt: admin.firestore.FieldValue.serverTimestamp(),
-      });
-
-      totalMerged++;
-    }
-
-    // Refresh triage embed on canonical
-    const updatedCanonical = await firestore.getIssueById(canonical.id);
-    await refreshTriageEmbed(interaction.guild, updatedCanonical, canonical.id, reporterCount);
-
-    mergeResults.push({
-      canonical: canonical.summary || canonical.id,
-      canonicalId: canonical.id,
-      merged: cluster.duplicates.map(d => d.summary || d.id),
-      mergedIds: cluster.duplicates.map(d => d.id),
-      reason: cluster.reason,
-      reporterCount,
+    const { target, sources, error } = await mergeIssues(admin.firestore(), {
+      targetId: cluster.canonical.id,
+      sourceIds: cluster.duplicates.map(issue => issue.id),
+      user: interaction.user,
+      guildId: interaction.guildId || interaction.guild?.id,
+      reason: `Reorganize: ${cluster.reason}`,
+      automatic: true,
     });
+    if (error) continue;
+    totalMerged += sources.length;
+    const reporterCount = target.reporterIds.length;
+    await refreshTriageEmbed(interaction.guild, target, target.id, reporterCount);
+    mergeResults.push({ target, sources, reason: cluster.reason, reporterCount });
   }
 
   // Build summary embed
@@ -716,19 +482,23 @@ async function executeReorganize(interaction) {
     )
     .setTimestamp();
 
-  for (const result of mergeResults.slice(0, 10)) {
-    const mergedList = result.mergedIds.map((id, i) =>
-      `\`${id.slice(0, 8)}…\` ${(result.merged[i] || '').slice(0, 50)}`
+  let shown = 0;
+  for (const { target, sources, reporterCount, reason } of mergeResults.slice(0, 10)) {
+    const mergedList = sources.map(issue =>
+      `\`${issue.id.slice(0, 8)}…\` ${(issue.summary || issue.id).slice(0, 50)}`
     ).join('\n');
 
-    embed.addFields({
-      name: `\`${result.canonicalId.slice(0, 8)}…\` ${result.canonical.slice(0, 50)} (${result.reporterCount} reporters)`,
-      value: `**Merged in:**\n${mergedList}\n*${result.reason}*`.slice(0, 1024),
-    });
+    const group = {
+      name: `\`${target.id.slice(0, 8)}…\` ${(target.summary || target.id).slice(0, 50)} (${reporterCount} reporters)`,
+      value: `**Merged in:**\n${mergedList}\n*${reason}*`.slice(0, 1024),
+    };
+    if (embed.length + group.name.length + group.value.length > 5800) break;
+    embed.addFields(group);
+    shown++;
   }
 
-  if (mergeResults.length > 10) {
-    embed.addFields({ name: '...', value: `_and ${mergeResults.length - 10} more groups_` });
+  if (mergeResults.length > shown) {
+    embed.addFields({ name: '...', value: `_and ${mergeResults.length - shown} more groups_` });
   }
 
   embed.setFooter({ text: `Reorganized by ${interaction.user.username}` });
@@ -742,34 +512,9 @@ function buildProgressBar(pct) {
   return '`' + '█'.repeat(filled) + '░'.repeat(empty) + '`';
 }
 
-/**
- * Thread already linked to an issue — refresh context and reporter list.
- */
-async function handleExistingLinked(interaction, issue, messages, reporters, fullText) {
-  // Add any new reporters
-  let reporterCount = (issue.reporterIds || []).length;
-  for (const r of reporters) {
-    const result = await firestore.addReporter(issue.id, r.id, r.name);
-    if (result) reporterCount = (result.reporterIds || []).length;
-  }
-
-  // Append new context from messages not already tracked
-  const existingContextCount = (issue.threadContext || []).length;
-  const humanMessages = messages.filter(m => !m.author.bot && m.content?.trim());
-  const newMessages = humanMessages.slice(existingContextCount);
-
-  for (const msg of newMessages) {
-    await firestore.appendThreadContext(issue.id, `${msg.author.username}: ${msg.content.trim()}`);
-  }
-
-  const updatedIssue = await firestore.getIssueById(issue.id);
-  const totalContext = (updatedIssue.threadContext || []).length;
-
-  // Update triage embed if possible
-  await refreshTriageEmbed(interaction.guild, updatedIssue, issue.id, reporterCount);
-
+function replyUpdated(interaction, { issue, reporterCount, contextCount }) {
   const embed = new EmbedBuilder()
-    .setColor(PRIORITY_COLORS[issue.priority] ?? 0x5865f2)
+    .setColor(priorityColor(issue.priority))
     .setTitle('Issue Updated')
     .setDescription(
       `This post is already linked to issue \`${issue.id}\`.\n\n` +
@@ -780,7 +525,7 @@ async function handleExistingLinked(interaction, issue, messages, reporters, ful
       { name: 'Priority', value: issue.priority || 'unclassified', inline: true },
       { name: 'Status', value: (issue.status || 'open').toUpperCase(), inline: true },
       { name: 'Reporters', value: `**${reporterCount}** unique user${reporterCount !== 1 ? 's' : ''}`, inline: true },
-      { name: 'Context Entries', value: `${totalContext}`, inline: true },
+      { name: 'Context Entries', value: `${contextCount}`, inline: true },
     )
     .setFooter({ text: `Issue ID: ${issue.id}` })
     .setTimestamp();
@@ -788,39 +533,7 @@ async function handleExistingLinked(interaction, issue, messages, reporters, ful
   return interaction.editReply({ embeds: [embed] });
 }
 
-/**
- * Found a similar existing issue — merge context and bump reporter count.
- */
-async function handleDuplicate(interaction, thread, classification, match, reporters, messages, forumTags) {
-  const existing = match.issue;
-  const similarity = Math.round(match.score * 100);
-
-  // Add all reporters from this thread to the existing issue
-  let reporterCount = (existing.reporterIds || []).length;
-  for (const r of reporters) {
-    const result = await firestore.addReporter(existing.id, r.id, r.name);
-    if (result) reporterCount = (result.reporterIds || []).length;
-  }
-
-  // Append this thread's conversation as context
-  const humanMessages = messages.filter(m => !m.author.bot && m.content?.trim());
-  const contextSummary = humanMessages.map(m => `${m.author.username}: ${m.content.trim()}`).join('\n');
-  if (contextSummary) {
-    await firestore.appendThreadContext(
-      existing.id,
-      `[Feedback post "${thread.name}" — ${reporters.length} reporter${reporters.length !== 1 ? 's' : ''}]: ${contextSummary.slice(0, 1500)}`
-    );
-  }
-
-  // Link this thread to the existing issue so future messages auto-track
-  await firestore.updateIssueThreadId(existing.id, thread.id);
-
-  const updatedIssue = await firestore.getIssueById(existing.id);
-  const totalContext = (updatedIssue.threadContext || []).length;
-
-  // Update triage embed
-  await refreshTriageEmbed(interaction.guild, updatedIssue, existing.id, reporterCount);
-
+function replyMerged(interaction, { issue: existing, classification, similarity, reporterCount, contextCount }) {
   const embed = new EmbedBuilder()
     .setColor(0xffa500)
     .setTitle('Duplicate Found — Merged')
@@ -834,7 +547,7 @@ async function handleDuplicate(interaction, thread, classification, match, repor
       { name: 'Match', value: `${similarity}%`, inline: true },
       { name: 'Priority', value: existing.priority || 'unclassified', inline: true },
       { name: 'Reporters', value: `**${reporterCount}** unique user${reporterCount !== 1 ? 's' : ''}`, inline: true },
-      { name: 'Context Entries', value: `${totalContext}`, inline: true },
+      { name: 'Context Entries', value: `${contextCount}`, inline: true },
     )
     .setFooter({ text: `Existing Issue ID: ${existing.id}` })
     .setTimestamp();
@@ -842,74 +555,9 @@ async function handleDuplicate(interaction, thread, classification, match, repor
   return interaction.editReply({ embeds: [embed] });
 }
 
-/**
- * No duplicate — create a brand new issue from this forum post.
- */
-async function handleNewIssue(interaction, thread, starterMessage, classification, reporters, messages, forumTags, fullText) {
-  // Collect attachments from all messages
-  const attachments = [];
-  for (const msg of [starterMessage, ...messages]) {
-    for (const att of msg.attachments.values()) {
-      attachments.push({
-        url: att.url,
-        name: att.name,
-        contentType: att.contentType,
-        size: att.size,
-        isImage: att.contentType?.startsWith('image/') || false,
-      });
-    }
-  }
-
-  // Build reporter list
-  const reporterList = reporters.map(r => ({
-    id: r.id,
-    name: r.name,
-    addedAt: new Date().toISOString(),
-  }));
-
-  const issueData = {
-    source: 'feedback-triage',
-    threadId: thread.id,
-    channelId: thread.parentId,
-    guildId: interaction.guild.id,
-    messageId: starterMessage.id,
-    reporterId: thread.ownerId,
-    reporterName: reporters[0]?.name || 'unknown',
-    reporterIds: reporterList,
-    text: fullText,
-    forumTags,
-    priority: classification.priority,
-    category: classification.category,
-    summary: classification.summary,
-    reasoning: classification.reasoning,
-    attachments: attachments.length > 0 ? attachments : null,
-  };
-
-  if (classification.raw) issueData.rawAiResponse = classification.raw;
-
-  // Build thread context from follow-up messages
-  const humanMessages = messages.filter(m => !m.author.bot && m.content?.trim());
-  if (humanMessages.length > 0) {
-    issueData.threadContext = humanMessages.map(m => ({
-      text: `${m.author.username}: ${m.content.trim()}`,
-      addedAt: m.createdAt.toISOString(),
-    }));
-  }
-
-  const issueId = await firestore.saveIssue(issueData);
-
-  // Post triage embed
-  const savedIssue = await firestore.getIssueById(issueId);
-  const triageMessageId = await postIssueEmbed(interaction.guild, savedIssue, issueId);
-  if (triageMessageId) {
-    await firestore.updateIssueTriageMessageId(issueId, triageMessageId);
-  }
-
-  const reporterCount = reporterList.length;
-  const contextCount = (issueData.threadContext || []).length;
-
+async function replyCreated(interaction, { issueId, classification, reporterCount, contextCount }) {
   const embed = new EmbedBuilder()
-    .setColor(PRIORITY_COLORS[classification.priority] ?? 0x5865f2)
+    .setColor(priorityColor(classification.priority))
     .setTitle('Issue Created from Feedback')
     .setDescription(
       `I've triaged this forum post into a new issue.\n\n` +
@@ -933,28 +581,17 @@ async function handleNewIssue(interaction, thread, starterMessage, classificatio
 
   // Post follow-up question if AI generated one
   if (classification.follow_up) {
-    await thread.send(classification.follow_up);
+    await interaction.channel.send(classification.follow_up);
   }
 }
 
 // --- Helpers ---
 
 async function scrapeThread(thread) {
-  let allMessages = [];
-  let lastId;
-  while (true) {
-    const batch = await thread.messages.fetch({ limit: 100, ...(lastId && { before: lastId }) });
-    if (batch.size === 0) break;
-    allMessages.push(...batch.values());
-    lastId = batch.last().id;
-    if (batch.size < 100) break;
-  }
-
-  allMessages.sort((a, b) => a.createdTimestamp - b.createdTimestamp);
-
+  const allMessages = await fetchChannelMessages(thread);
   let starterMessage = null;
   try {
-    starterMessage = await thread.fetchStarterMessage();
+    starterMessage = await thread.fetchStarterMessage() || allMessages[0] || null;
   } catch {
     // Fall back to first message
     starterMessage = allMessages[0] || null;
@@ -996,28 +633,14 @@ function buildFullText(threadTitle, starterMessage, followUpMessages) {
   return text.trim();
 }
 
-async function refreshTriageEmbed(guild, issue, issueId, reporterCount) {
-  const triageChannelName = getConfig('triage_channel') || 'eng-triage';
-  if (!issue?.triageMessageId) return;
-
-  const triageChannel = guild.channels.cache.find(
-    ch => ch.name === triageChannelName && ch.isTextBased()
-  );
-  if (!triageChannel) return;
-
-  try {
-    const triageMsg = await triageChannel.messages.fetch(issue.triageMessageId);
-    const embed = buildIssueEmbed(issue, issueId);
-    embed.addFields({
+function refreshTriageEmbed(guild, issue, issueId, reporterCount) {
+  return refreshTriageEmbedForIssue(guild, issue, issueId, {
+    field: {
       name: 'Affected Users',
       value: `**${reporterCount}** unique reporter${reporterCount !== 1 ? 's' : ''}`,
       inline: true,
-    });
-    embed.setTimestamp();
-    await triageMsg.edit({ embeds: [embed] });
-  } catch {
-    // Triage message may have been deleted
-  }
+    },
+  });
 }
 
 async function autocomplete(interaction) {
@@ -1050,4 +673,4 @@ async function autocomplete(interaction) {
   }
 }
 
-module.exports = { data: commandData, execute, autocomplete };
+module.exports = { data: commandData, requiresFirebase: true, requiresOpenRouter: ['run', 'scrape', 'reorganize'], execute, autocomplete };

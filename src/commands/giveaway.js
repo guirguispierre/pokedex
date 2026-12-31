@@ -6,6 +6,7 @@ function getDb() {
 }
 
 const moduleExports = {
+  requiresFirebase: true,
   data: new SlashCommandBuilder()
     .setName('giveaway')
     .setDescription('Manage giveaways')

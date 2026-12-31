@@ -1,6 +1,5 @@
 const { SlashCommandBuilder, EmbedBuilder, PermissionFlagsBits } = require('discord.js');
 const admin = require('firebase-admin');
-const { getConfig } = require('../config/config');
 
 function getDb() {
   return admin.firestore();
@@ -168,4 +167,4 @@ async function handleStarReaction(reaction, user) {
   }
 }
 
-module.exports = { data: commandData, execute, handleStarReaction };
+module.exports = { data: commandData, requiresFirebase: true, execute, handleStarReaction };

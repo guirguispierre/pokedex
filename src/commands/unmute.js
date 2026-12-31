@@ -1,9 +1,5 @@
 const { SlashCommandBuilder, EmbedBuilder, PermissionFlagsBits } = require('discord.js');
-const admin = require('firebase-admin');
-
-function getDb() {
-  return admin.firestore();
-}
+const { logAppliedAction, reasonField } = require('../services/moderation');
 
 const commandData = new SlashCommandBuilder()
   .setName('unmute')
@@ -30,21 +26,7 @@ async function execute(interaction) {
     return interaction.editReply('Failed to unmute this user. Please check bot permissions and try again.');
   }
 
-  // The unmute already applied; a failed log shouldn't be reported as a failed unmute.
-  try {
-    await getDb().collection('infractions').add({
-      type: 'unmute',
-      userId: target.id,
-      username: target.username,
-      guildId: interaction.guild.id,
-      reason,
-      moderatorId: interaction.user.id,
-      moderatorName: interaction.user.username,
-      createdAt: admin.firestore.FieldValue.serverTimestamp(),
-    });
-  } catch (err) {
-    console.error('Failed to log unmute infraction:', err);
-  }
+  await logAppliedAction(interaction, { type: 'unmute', target, reason });
 
   const embed = new EmbedBuilder()
     .setTitle('🔊 User Unmuted')
@@ -52,7 +34,7 @@ async function execute(interaction) {
     .addFields(
       { name: 'User', value: `${target} (${target.username})`, inline: true },
       { name: 'Moderator', value: `${interaction.user}`, inline: true },
-      { name: 'Reason', value: reason },
+      reasonField(reason),
     )
     .setTimestamp();
 
@@ -63,4 +45,4 @@ async function execute(interaction) {
   await interaction.editReply({ embeds: [embed] });
 }
 
-module.exports = { data: commandData, execute };
+module.exports = { data: commandData, requiresFirebase: true, execute };

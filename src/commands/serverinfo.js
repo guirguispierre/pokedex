@@ -5,13 +5,13 @@ const commandData = new SlashCommandBuilder()
   .setDescription('Show server stats and info');
 
 async function execute(interaction) {
+  await interaction.deferReply();
   const guild = interaction.guild;
   await guild.members.fetch().catch(() => {});
 
   const totalMembers = guild.memberCount;
   const humans = guild.members.cache.filter(m => !m.user.bot).size;
   const bots = guild.members.cache.filter(m => m.user.bot).size;
-  const online = guild.members.cache.filter(m => m.presence?.status === 'online').size;
 
   const textChannels = guild.channels.cache.filter(c => c.type === ChannelType.GuildText).size;
   const voiceChannels = guild.channels.cache.filter(c => c.type === ChannelType.GuildVoice).size;
@@ -51,7 +51,7 @@ async function execute(interaction) {
     embed.setImage(guild.bannerURL({ size: 512 }));
   }
 
-  await interaction.reply({ embeds: [embed] });
+  await interaction.editReply({ embeds: [embed] });
 }
 
 module.exports = { data: commandData, execute };

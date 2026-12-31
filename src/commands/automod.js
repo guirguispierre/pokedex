@@ -550,4 +550,4 @@ async function autocomplete(interaction) {
   await interaction.respond([]);
 }
 
-module.exports = { data: commandData, execute, autocomplete };
+module.exports = { data: commandData, requiresFirebase: true, execute, autocomplete };

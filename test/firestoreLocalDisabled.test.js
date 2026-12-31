@@ -4,6 +4,7 @@ const assert = require('node:assert/strict');
 describe('firestore local disabled mode', () => {
   test('does not require Firebase env for local no-op reads/writes', async () => {
     const saved = { ...process.env };
+    delete process.env.FIREBASE_SERVICE_ACCOUNT;
     delete process.env.FIREBASE_PROJECT_ID;
     delete process.env.FIREBASE_CLIENT_EMAIL;
     delete process.env.FIREBASE_PRIVATE_KEY;
@@ -14,7 +15,11 @@ describe('firestore local disabled mode', () => {
     try {
       firestore.init();
       assert.equal(firestore.isEnabled(), false);
+      const config = await firestore.getAllConfigOverrides();
+      config.model = 'anything';
       assert.deepEqual(await firestore.getAllConfigOverrides(), {});
+      const issues = await firestore.getOpenIssues();
+      issues.push('ignored');
       assert.deepEqual(await firestore.getOpenIssues(), []);
       assert.match(await firestore.saveIssue({ summary: 'local' }), /^local-/);
     } finally {

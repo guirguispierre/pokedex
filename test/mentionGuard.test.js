@@ -40,3 +40,11 @@ test('merely replying to the bot (no typed @) does not count', () => {
 test('replying to the bot AND typing @bot still counts', () => {
   assert.equal(mentionsBotDirectly(fakeMessage({ repliedToBot: true, parsed: true }), BOT), true);
 });
+
+test('a report without Firebase never reaches the queue or issues a local ticket', async t => {
+  const { handleMention } = require('../src/triggers/mention');
+  const reply = t.mock.fn();
+  await handleMention({ content: '<@123> missing events', reply });
+  assert.equal(reply.mock.callCount(), 1);
+  assert.match(reply.mock.calls[0].arguments[0], /unavailable/);
+});

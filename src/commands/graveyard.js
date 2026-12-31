@@ -130,4 +130,4 @@ async function trackBulkDeletedMessages(messages) {
   }
 }
 
-module.exports = { data: commandData, execute, trackDeletedMessage, trackBulkDeletedMessages };
+module.exports = { data: commandData, requiresFirebase: true, execute, trackDeletedMessage, trackBulkDeletedMessages };

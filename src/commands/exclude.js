@@ -118,4 +118,4 @@ async function execute(interaction) {
   }
 }
 
-module.exports = { data, execute, computeLastExclusions };
+module.exports = { data, requiresFirebase: true, execute, computeLastExclusions };

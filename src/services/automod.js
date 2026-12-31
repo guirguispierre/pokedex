@@ -285,7 +285,7 @@ function containsDiscordInvite(content) {
 // collapse whitespace (so the bounded [^\n] spans still match across former line breaks).
 function normalizeForScan(content) {
   return String(content)
-    .replace(/[​-‍⁠﻿­]/g, '')                       // zero-width / soft hyphen
+    .replace(/[\u200b-\u200d\u2060\ufeff\u00ad]/g, '')                       // zero-width / soft hyphen
     .replace(/[！-～]/g, c => String.fromCharCode(c.charCodeAt(0) - 0xFEE0)) // fullwidth -> ASCII
     .replace(/\s+/g, ' ');                                                   // collapse whitespace incl. newlines
 }

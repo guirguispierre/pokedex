@@ -1,8 +1,11 @@
 const { SlashCommandBuilder, EmbedBuilder, PermissionFlagsBits } = require('discord.js');
 const admin = require('firebase-admin');
+const { recordInfraction, reasonField, notifyUser } = require('../services/moderation');
 
-function getDb() {
-  return admin.firestore();
+function userInfractions(guildId, userId) {
+  return admin.firestore().collection('infractions')
+    .where('guildId', '==', guildId)
+    .where('userId', '==', userId);
 }
 
 const commandData = new SlashCommandBuilder()
@@ -28,6 +31,7 @@ const commandData = new SlashCommandBuilder()
       .addUserOption(opt => opt.setName('user').setDescription('User to clear warnings for').setRequired(true)));
 
 async function execute(interaction) {
+  await interaction.deferReply();
   const sub = interaction.options.getSubcommand();
   if (sub === 'add') return handleAdd(interaction);
   if (sub === 'list') return handleList(interaction);
@@ -36,7 +40,6 @@ async function execute(interaction) {
 }
 
 async function handleAdd(interaction) {
-  await interaction.deferReply();
   const target = interaction.options.getUser('user');
   const reason = interaction.options.getString('reason');
   const guildId = interaction.guild.id;
@@ -45,26 +48,15 @@ async function handleAdd(interaction) {
     return interaction.editReply('You cannot warn a bot.');
   }
 
-  const db = getDb();
-  const docRef = await db.collection('infractions').add({
-    type: 'warn',
-    userId: target.id,
-    username: target.username,
-    guildId,
-    reason,
-    moderatorId: interaction.user.id,
-    moderatorName: interaction.user.username,
-    createdAt: admin.firestore.FieldValue.serverTimestamp(),
-  });
+  const docRef = await recordInfraction(interaction, { type: 'warn', target, reason });
 
-  // Count total warnings for this user
-  const snapshot = await db.collection('infractions')
-    .where('guildId', '==', guildId)
-    .where('userId', '==', target.id)
-    .where('type', '==', 'warn')
-    .get();
-
-  const count = snapshot.size;
+  let count = 'Unavailable';
+  try {
+    const snapshot = await userInfractions(guildId, target.id).where('type', '==', 'warn').count().get();
+    count = snapshot.data().count;
+  } catch (err) {
+    console.error('Failed to count warnings:', err);
+  }
 
   const embed = new EmbedBuilder()
     .setTitle('⚠️ Warning Issued')
@@ -72,39 +64,23 @@ async function handleAdd(interaction) {
     .addFields(
       { name: 'User', value: `${target} (${target.username})`, inline: true },
       { name: 'Moderator', value: `${interaction.user}`, inline: true },
-      { name: 'Reason', value: reason },
+      reasonField(reason),
       { name: 'Total Warnings', value: `**${count}**`, inline: true },
       { name: 'Warning ID', value: `\`${docRef.id}\``, inline: true },
     )
     .setTimestamp();
 
-  // Try to DM the user
-  try {
-    const dmEmbed = new EmbedBuilder()
-      .setTitle(`⚠️ You have been warned in ${interaction.guild.name}`)
-      .setColor(0xffd700)
-      .addFields(
-        { name: 'Reason', value: reason },
-        { name: 'Total Warnings', value: `${count}` },
-      )
-      .setTimestamp();
-    await target.send({ embeds: [dmEmbed] });
-  } catch {
-    // Can't DM user
-  }
+  await notifyUser(target, `⚠️ You have been warned in ${interaction.guild.name}`, 0xffd700,
+    reasonField(reason), { name: 'Total Warnings', value: String(count) });
 
   await interaction.editReply({ embeds: [embed] });
 }
 
 async function handleList(interaction) {
-  await interaction.deferReply();
   const target = interaction.options.getUser('user');
   const guildId = interaction.guild.id;
 
-  const db = getDb();
-  const snapshot = await db.collection('infractions')
-    .where('guildId', '==', guildId)
-    .where('userId', '==', target.id)
+  const snapshot = await userInfractions(guildId, target.id)
     .orderBy('createdAt', 'desc')
     .limit(25)
     .get();
@@ -113,29 +89,32 @@ async function handleList(interaction) {
     return interaction.editReply(`${target.username} has no infractions on record.`);
   }
 
-  const lines = [];
+  let description = '';
+  let shown = 0;
   for (const doc of snapshot.docs) {
     const data = doc.data();
     const ts = data.createdAt ? `<t:${Math.floor(data.createdAt.toDate().getTime() / 1000)}:R>` : 'unknown';
-    lines.push(`**${data.type.toUpperCase()}** — ${data.reason}\n> By ${data.moderatorName} ${ts} · ID: \`${doc.id}\``);
+    const line = `**${data.type.toUpperCase()}** — ${reasonField(data.reason).value}\n> By ${data.moderatorName} ${ts} · ID: \`${doc.id}\``;
+    const next = description ? `${description}\n\n${line}` : line;
+    if (next.length > 4096) break;
+    description = next;
+    shown++;
   }
 
   const embed = new EmbedBuilder()
     .setTitle(`📋 Infractions for ${target.username}`)
     .setColor(0x5865f2)
-    .setDescription(lines.join('\n\n'))
-    .setFooter({ text: `${snapshot.size} infraction(s) found` })
+    .setDescription(description)
+    .setFooter({ text: `Showing ${shown} of ${snapshot.size} recent infraction(s)` })
     .setTimestamp();
 
   await interaction.editReply({ embeds: [embed] });
 }
 
 async function handleRemove(interaction) {
-  await interaction.deferReply();
   const id = interaction.options.getString('id');
 
-  const db = getDb();
-  const doc = await db.collection('infractions').doc(id).get();
+  const doc = await admin.firestore().collection('infractions').doc(id).get();
 
   if (!doc.exists) {
     return interaction.editReply(`No infraction found with ID \`${id}\`.`);
@@ -146,7 +125,7 @@ async function handleRemove(interaction) {
     return interaction.editReply('That infraction does not belong to this server.');
   }
 
-  await db.collection('infractions').doc(id).delete();
+  await doc.ref.delete();
 
   const embed = new EmbedBuilder()
     .setTitle('🗑️ Infraction Removed')
@@ -154,7 +133,7 @@ async function handleRemove(interaction) {
     .addFields(
       { name: 'Type', value: data.type.toUpperCase(), inline: true },
       { name: 'User', value: data.username, inline: true },
-      { name: 'Reason', value: data.reason },
+      reasonField(data.reason),
     )
     .setTimestamp();
 
@@ -162,21 +141,16 @@ async function handleRemove(interaction) {
 }
 
 async function handleClear(interaction) {
-  await interaction.deferReply();
   const target = interaction.options.getUser('user');
   const guildId = interaction.guild.id;
 
-  const db = getDb();
-  const snapshot = await db.collection('infractions')
-    .where('guildId', '==', guildId)
-    .where('userId', '==', target.id)
-    .get();
+  const snapshot = await userInfractions(guildId, target.id).get();
 
   if (snapshot.empty) {
     return interaction.editReply(`${target.username} has no infractions to clear.`);
   }
 
-  const batch = db.batch();
+  const batch = admin.firestore().batch();
   snapshot.forEach(doc => batch.delete(doc.ref));
   await batch.commit();
 
@@ -192,32 +166,23 @@ async function handleClear(interaction) {
 async function autocomplete(interaction) {
   const focused = interaction.options.getFocused().toLowerCase();
   const guildId = interaction.guild.id;
-  try {
-    const db = getDb();
-    const snapshot = await db.collection('infractions')
-      .where('guildId', '==', guildId)
-      .orderBy('createdAt', 'desc')
-      .limit(25)
-      .get();
-    const filtered = snapshot.docs
-      .filter(doc => {
-        const d = doc.data();
-        return doc.id.toLowerCase().includes(focused) ||
-          (d.username || '').toLowerCase().includes(focused) ||
-          (d.reason || '').toLowerCase().includes(focused);
-      })
-      .slice(0, 25)
-      .map(doc => {
-        const d = doc.data();
-        return {
-          name: `${d.type.toUpperCase()} | ${d.username} | ${(d.reason || '').slice(0, 50)}`,
-          value: doc.id,
-        };
+  const snapshot = await admin.firestore().collection('infractions')
+    .where('guildId', '==', guildId)
+    .orderBy('createdAt', 'desc')
+    .limit(25)
+    .get();
+
+  const choices = [];
+  for (const doc of snapshot.docs) {
+    const { type, username, reason } = doc.data();
+    if ([doc.id, username, reason].some(value => value?.toLowerCase().includes(focused))) {
+      choices.push({
+        name: `${type.toUpperCase()} | ${username} | ${(reason || '').slice(0, 50)}`.slice(0, 100),
+        value: doc.id,
       });
-    await interaction.respond(filtered);
-  } catch {
-    await interaction.respond([]);
+    }
   }
+  await interaction.respond(choices);
 }
 
-module.exports = { data: commandData, execute, autocomplete };
+module.exports = { data: commandData, requiresFirebase: true, execute, autocomplete };

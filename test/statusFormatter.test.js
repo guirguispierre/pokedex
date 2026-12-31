@@ -5,6 +5,7 @@ const { join } = require('node:path');
 const {
   buildSummaryEmbed,
   buildIncidentEmbed,
+  buildIncidentListEmbeds,
   buildTransitionEmbed,
   colorForIndicator,
   prettyStatus,
@@ -96,11 +97,47 @@ describe('buildIncidentEmbed', () => {
   });
 });
 
+test('incident lists and alerts share metadata but render different update details', () => {
+  const snapshot = normalize(fixture('active-incident.json'));
+  const [detail] = buildIncidentListEmbeds(snapshot, { statusPageUrl: STATUS_URL });
+  const alert = buildIncidentEmbed(snapshot.incidents[0], { kind: 'new', statusPageUrl: STATUS_URL });
+  const list = detail.toJSON();
+  const notification = alert.toJSON();
+
+  assert.equal(list.title, '🔴 Poke Down');
+  assert.equal(list.url, notification.url);
+  assert.equal(list.color, notification.color);
+  assert.deepEqual(list.fields.slice(0, 3), notification.fields);
+  assert.equal(list.fields[3].name, 'Last Updated');
+  assert.match(list.description, /Investigating/);
+  assert.ok(notification.description.startsWith('> '));
+});
+
+test('incident list omits invalid dates and falls back to the status page', () => {
+  const incident = {
+    name: 'A'.repeat(400), createdAt: 'unknown', updatedAt: 'invalid',
+    updates: [{ body: 'Investigating', createdAt: 'invalid' }],
+  };
+  const [embed] = buildIncidentListEmbeds({ incidents: [incident] }, { statusPageUrl: STATUS_URL });
+  const { title, url, fields, description } = embed.toJSON();
+  assert.equal(title.length, 256);
+  assert.equal(url, STATUS_URL);
+  assert.equal(fields.length, 2);
+  assert.equal(description, '> Investigating');
+});
+
+test('summaries accept empty component lists and stay within the Discord description limit', () => {
+  const snap = normalize({});
+  const summary = () => buildSummaryEmbed(snap, { statusPageUrl: STATUS_URL }).embed.toJSON();
+  assert.match(summary().description, /No component data/);
+  snap.components.push({ name: 'x'.repeat(5000), status: 'operational' });
+  assert.equal(summary().description.length, 4096);
+});
+
 describe('buildTransitionEmbed', () => {
   test('shows prev and next status names', () => {
     const embed = buildTransitionEmbed(
       { name: 'App', prev: 'operational', next: 'degraded_performance' },
-      STATUS_URL,
     );
     const text = JSON.stringify(embed.toJSON());
     assert.ok(text.includes('App'));

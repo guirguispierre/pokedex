@@ -1,16 +1,11 @@
-const { SlashCommandBuilder, EmbedBuilder, PermissionFlagsBits, ChannelType } = require('discord.js');
+const { SlashCommandBuilder, EmbedBuilder, MessageFlags, PermissionFlagsBits, ChannelType } = require('discord.js');
 const firestore = require('../services/firestore');
-const { buildIssueEmbed, postIssueEmbed } = require('../services/triage');
+const { postIssueEmbed, priorityColor } = require('../services/triage');
 const { classifyIssue } = require('../services/openrouter');
-const { getConfig } = require('../config/config');
-
-const PRIORITY_COLORS = {
-  critical: 0xff0000,
-  high: 0xff8c00,
-  medium: 0xffd700,
-  low: 0x00cc00,
-  unclassified: 0x808080,
-};
+const { refreshTriageEmbedForIssue } = require('../services/addContext');
+const { collectAttachments } = require('../services/issueIntake');
+const { fetchChannelMessages } = require('../utils/channelMessages');
+const { toDate } = require('../utils/timestamps');
 
 const STATUS_CHOICES = [
   { name: 'Open', value: 'open' },
@@ -167,16 +162,6 @@ async function handleReopen(interaction) {
   const issue = await firestore.getIssueById(issueId);
   if (!issue) return interaction.editReply(`Issue \`${issueId}\` not found.`);
   if (issue.status === 'open') return interaction.editReply(`Issue \`${issueId}\` is already open.`);
-  if (issue.status === 'deleted') {
-    // Clear deletion metadata when reopening a soft-deleted issue
-    const admin = require('firebase-admin');
-    const db = admin.firestore();
-    await db.collection('issues').doc(issueId).update({
-      deletedAt: admin.firestore.FieldValue.delete(),
-      deletedBy: admin.firestore.FieldValue.delete(),
-    });
-  }
-
   await firestore.updateIssueStatus(issueId, 'open', null);
   const updatedIssue = await firestore.getIssueById(issueId);
 
@@ -212,15 +197,6 @@ async function handleRevive(interaction) {
 
   // Reopen the issue if it's not already open
   if (issue.status !== 'open') {
-    // Clear deletion metadata if it was soft-deleted
-    if (issue.status === 'deleted') {
-      const admin = require('firebase-admin');
-      const db = admin.firestore();
-      await db.collection('issues').doc(issueId).update({
-        deletedAt: admin.firestore.FieldValue.delete(),
-        deletedBy: admin.firestore.FieldValue.delete(),
-      });
-    }
     await firestore.updateIssueStatus(issueId, 'open', null);
   }
 
@@ -228,9 +204,6 @@ async function handleRevive(interaction) {
 
   // Re-post the triage embed since the old one was likely deleted
   await postIssueEmbed(interaction.guild, updatedIssue, issueId);
-  // Refetch to get the new triageMessageId
-  const issueFinal = await firestore.getIssueById(issueId);
-
   // Determine who to ping — explicit user or original reporter
   const reporterMention = targetUser
     ? `<@${targetUser.id}>`
@@ -248,7 +221,7 @@ async function handleRevive(interaction) {
   await firestore.updateIssueThreadId(issueId, thread.id);
 
   // Send the intro embed so Pokedex starts the conversation
-  const color = PRIORITY_COLORS[issue.priority] ?? 0x808080;
+  const color = priorityColor(issue.priority);
   const introEmbed = new EmbedBuilder()
     .setColor(color)
     .setTitle('Issue Revived — Need More Context')
@@ -286,21 +259,7 @@ async function handleRecover(interaction) {
     return interaction.editReply(`This thread is already linked to issue \`${existing.id}\` (status: ${existing.status}). Use \`/issue reopen\` instead.`);
   }
 
-  // Scrape all messages from the thread (capped to prevent resource exhaustion)
-  let allMessages = [];
-  let lastId;
-  const MAX_RECOVER_MESSAGES = 500;
-  while (allMessages.length < MAX_RECOVER_MESSAGES) {
-    const batch = await thread.messages.fetch({ limit: 100, ...(lastId && { before: lastId }) });
-    if (batch.size === 0) break;
-    allMessages.push(...batch.values());
-    if (batch.size < 100) break;
-    lastId = batch.last().id;
-  }
-
-  // Sort oldest first
-  allMessages.sort((a, b) => a.createdTimestamp - b.createdTimestamp);
-
+  const allMessages = await fetchChannelMessages(thread, 500);
   if (allMessages.length === 0) {
     return interaction.editReply('The thread has no messages to recover.');
   }
@@ -320,13 +279,7 @@ async function handleRecover(interaction) {
   // Classify the scraped conversation
   const classification = await classifyIssue(conversationText);
 
-  // Collect any attachments from the conversation
-  const attachments = [];
-  for (const msg of humanMessages) {
-    for (const att of msg.attachments.values()) {
-      attachments.push({ url: att.url, name: att.name, contentType: att.contentType });
-    }
-  }
+  const attachments = humanMessages.flatMap(msg => collectAttachments(msg.attachments));
 
   // Save the new issue
   const issueData = {
@@ -366,7 +319,7 @@ async function handleRecover(interaction) {
   }
 
   // Send a continuation message in the thread so Pokedex keeps the conversation going
-  const color = PRIORITY_COLORS[classification.priority] ?? 0x808080;
+  const color = priorityColor(classification.priority);
   const recoverEmbed = new EmbedBuilder()
     .setColor(color)
     .setTitle('Issue Recovered')
@@ -401,7 +354,7 @@ async function handleView(interaction) {
   const issue = await firestore.getIssueById(issueId);
   if (!issue) return interaction.editReply(`Issue \`${issueId}\` not found.`);
 
-  const color = PRIORITY_COLORS[issue.priority] ?? 0x808080;
+  const color = priorityColor(issue.priority);
   const hasMessageLink = issue.guildId && issue.channelId && issue.messageId
     && issue.channelId !== 'mcp'
     && !String(issue.messageId).startsWith('mcp-');
@@ -465,13 +418,9 @@ async function handleView(interaction) {
 async function handleList(interaction) {
   await interaction.deferReply({ ephemeral: true });
   const filter = interaction.options.getString('filter');
-  const limit = Math.min(interaction.options.getInteger('limit') || 10, 25);
+  const limit = Math.min(Math.max(interaction.options.getInteger('limit') ?? 10, 1), 25);
 
-  let issues = await firestore.getOpenIssues(limit);
-
-  if (filter) {
-    issues = issues.filter(i => i.priority === filter);
-  }
+  const issues = await firestore.getOpenIssues(limit, filter);
 
   if (issues.length === 0) {
     return interaction.editReply(filter ? `No open **${filter}** issues.` : 'No open issues!');
@@ -482,15 +431,8 @@ async function handleList(interaction) {
     .setColor(0x5865f2)
     .setDescription(`Showing ${issues.length} open issue${issues.length !== 1 ? 's' : ''}`);
 
-  for (const issue of issues.slice(0, limit)) {
-    embed.addFields({
-      name: `${priorityEmoji(issue.priority)} ${issue.summary?.slice(0, 80) || 'Untitled'}`,
-      value: buildIssueListValue(issue),
-    });
-  }
-
   embed.setFooter({ text: 'Use /issue view <id> for details • /issue close <id> to resolve' });
-  await interaction.editReply({ embeds: [embed] });
+  return replyIssueList(interaction, embed, issues);
 }
 
 async function handleStatus(interaction) {
@@ -526,7 +468,7 @@ async function handleStatus(interaction) {
 async function handleMine(interaction) {
   await interaction.deferReply({ ephemeral: true });
   const status = interaction.options.getString('status') || 'all';
-  const limit = Math.min(interaction.options.getInteger('limit') || 5, 10);
+  const limit = Math.min(Math.max(interaction.options.getInteger('limit') ?? 5, 1), 10);
 
   const issues = await firestore.getRecentIssuesByReporter(interaction.user.id, { status, limit });
   if (issues.length === 0) {
@@ -538,40 +480,27 @@ async function handleMine(interaction) {
     .setColor(0x5865f2)
     .setDescription(`Showing ${issues.length} recent report${issues.length === 1 ? '' : 's'}`);
 
-  for (const issue of issues) {
-    embed.addFields({
-      name: `${priorityEmoji(issue.priority)} ${issue.summary?.slice(0, 80) || 'Untitled'}`,
-      value: buildIssueListValue(issue),
-    });
-  }
-
-  await interaction.editReply({ embeds: [embed] });
+  return replyIssueList(interaction, embed, issues);
 }
 
 async function handleSearch(interaction) {
   await interaction.deferReply({ ephemeral: true });
   const query = interaction.options.getString('query');
   const status = interaction.options.getString('status') || 'all';
-  const limit = Math.min(interaction.options.getInteger('limit') || 8, 10);
+  const limit = Math.min(Math.max(interaction.options.getInteger('limit') ?? 8, 1), 10);
 
   const issues = await firestore.searchIssues(query, { status, limit });
+  const label = query.length > 230 ? query.slice(0, 229) + '…' : query;
   if (issues.length === 0) {
-    return interaction.editReply(`No issues matched \`${query}\`.`);
+    return interaction.editReply(`No issues matched \`${label}\`.`);
   }
 
   const embed = new EmbedBuilder()
-    .setTitle(`Search Results for "${query}"`)
+    .setTitle(`Search Results for "${label}"`)
     .setColor(0x5865f2)
     .setDescription(`Found ${issues.length} matching issue${issues.length === 1 ? '' : 's'}`);
 
-  for (const issue of issues) {
-    embed.addFields({
-      name: `${priorityEmoji(issue.priority)} ${issue.summary?.slice(0, 80) || 'Untitled'}`,
-      value: buildIssueListValue(issue),
-    });
-  }
-
-  await interaction.editReply({ embeds: [embed] });
+  return replyIssueList(interaction, embed, issues);
 }
 
 async function handleAssign(interaction) {
@@ -654,7 +583,26 @@ async function handleContext(interaction) {
   await interaction.editReply(`Added context to issue \`${issueId}\` (${contextCount} context entries total).`);
 }
 
-function buildIssueListValue(issue) {
+async function replyIssueList(interaction, template, issues) {
+  // Discord's 6,000-character budget is shared by all embeds in a message.
+  let page = EmbedBuilder.from(template);
+  const pages = [page];
+  for (const issue of issues) {
+    const field = issueListField(issue);
+    if (page.length + field.name.length + field.value.length > 6000) {
+      page = EmbedBuilder.from(template);
+      pages.push(page);
+    }
+    page.addFields(field);
+  }
+
+  await interaction.editReply({ embeds: [pages[0]] });
+  for (const embed of pages.slice(1)) {
+    await interaction.followUp({ embeds: [embed], flags: MessageFlags.Ephemeral });
+  }
+}
+
+function issueListField(issue) {
   const status = (issue.status || 'open').toUpperCase();
   const category = issue.category?.replace(/_/g, ' ') || 'other';
   const assignee = issue.assigneeName ? ` • assigned: ${issue.assigneeName}` : '';
@@ -665,7 +613,10 @@ function buildIssueListValue(issue) {
     ? ` • [jump](https://discord.com/channels/${issue.guildId}/${issue.channelId}/${issue.messageId})`
     : '';
 
-  return `\`${issue.id}\` • ${status} • ${category}${assignee}${link}`;
+  return {
+    name: `${priorityEmoji(issue.priority)} ${issue.summary?.slice(0, 80) || 'Untitled'}`,
+    value: `\`${issue.id}\` • ${status} • ${category}${assignee}${link}`.slice(0, 1024),
+  };
 }
 
 function priorityEmoji(priority) {
@@ -677,42 +628,31 @@ function priorityEmoji(priority) {
 }
 
 function formatRelativeTime(value) {
-  const date = value ? new Date(value) : null;
-  if (!date || Number.isNaN(date.getTime())) return '';
-  return `<t:${Math.floor(date.getTime() / 1000)}:R>`;
+  const date = toDate(value);
+  return date ? `<t:${Math.floor(date.getTime() / 1000)}:R>` : '';
 }
 
-async function updateTriageEmbed(guild, issue, issueId, action, detail, username) {
-  const triageChannelName = getConfig('triage_channel') || 'eng-triage';
-  if (!issue?.triageMessageId) return;
-
-  const triageChannel = guild.channels.cache.find(
-    channel => channel.name === triageChannelName && channel.isTextBased()
-  );
-  if (!triageChannel) return;
-
-  try {
-    const triageMsg = await triageChannel.messages.fetch(issue.triageMessageId);
-    const embed = buildIssueEmbed(issue, issueId);
-
-    if (action === 'closed') {
-      embed.setColor(0x808080);
-      embed.addFields({ name: '✅ Closed', value: `By **${username}** — ${detail}` });
-    } else if (action === 'reopened') {
-      embed.addFields({ name: '🔄 Reopened', value: `By **${username}**` });
-    } else if (action === 'assigned') {
-      embed.addFields({ name: '👤 Assigned', value: `Set to **${detail}** by **${username}**` });
-    } else if (action === 'noted') {
-      embed.addFields({ name: '📝 Latest Note', value: `**${username}**: ${detail.slice(0, 240)}` });
-    } else if (action === 'context') {
-      embed.addFields({ name: '💬 Context Added', value: `**${username}**: ${detail.slice(0, 240)}` });
-    }
-
-    embed.setTimestamp();
-    await triageMsg.edit({ embeds: [embed] });
-  } catch {
-    // Triage message may have been deleted
+function updateTriageEmbed(guild, issue, issueId, action, detail, username) {
+  let field;
+  switch (action) {
+    case 'closed':
+      field = { name: '✅ Closed', value: `By **${username}** — ${detail}`.slice(0, 1024) };
+      break;
+    case 'reopened':
+      field = { name: '🔄 Reopened', value: `By **${username}**` };
+      break;
+    case 'assigned':
+      field = { name: '👤 Assigned', value: `Set to **${detail}** by **${username}**` };
+      break;
+    case 'noted':
+    case 'context':
+      field = {
+        name: action === 'noted' ? '📝 Latest Note' : '💬 Context Added',
+        value: `**${username}**: ${detail.slice(0, 240)}`,
+      };
+      break;
   }
+  return refreshTriageEmbedForIssue(guild, issue, issueId, { field, color: action === 'closed' ? 0x808080 : null });
 }
 
 async function autocomplete(interaction) {
@@ -736,4 +676,4 @@ async function autocomplete(interaction) {
   }
 }
 
-module.exports = { data: commandData, execute, autocomplete };
+module.exports = { data: commandData, requiresFirebase: true, requiresOpenRouter: ['recover'], execute, autocomplete };

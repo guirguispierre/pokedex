@@ -21,4 +21,4 @@ async function execute(interaction) {
   return interaction.reply({ content: 'Excluded that message from Pokedex context.', ephemeral: true });
 }
 
-module.exports = { data, execute };
+module.exports = { data, requiresFirebase: true, execute };

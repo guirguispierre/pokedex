@@ -3,6 +3,7 @@ const path = require('path');
 const crypto = require('crypto');
 const rateLimit = require('express-rate-limit');
 const firestore = require('../services/firestore');
+const { serializeIssue, serializeRecipe, queryLimit, filterRecipes } = require('./data');
 
 const app = express();
 
@@ -49,30 +50,13 @@ app.use(express.static(path.join(__dirname, 'public')));
 // API: Get all recipes (public — no auth required)
 app.get('/api/recipes', async (req, res) => {
   try {
-    const { tag, source, limit: limitParam, search } = req.query;
-    const safeLimit = Math.min(Math.max(parseInt(limitParam) || 200, 1), 500);
-    let recipes = await firestore.getApprovedRecipes(safeLimit);
-
-    // Note: In-memory filtering is limited to the top N recipes by shareCount.
-    // If the collection exceeds safeLimit, filtered results may be incomplete.
-    if (tag) recipes = recipes.filter(r => (r.tags || []).includes(tag.toLowerCase()));
-    if (source) recipes = recipes.filter(r => (r.source || '').toLowerCase() === source.toLowerCase());
-    if (search) {
-      const q = search.toLowerCase();
-      recipes = recipes.filter(r =>
-        (r.title || '').toLowerCase().includes(q) ||
-        (r.description || '').toLowerCase().includes(q) ||
-        (r.tags || []).some(t => t.includes(q))
-      );
+    const { tag, source, search, limit } = req.query;
+    if ([tag, source, search].some(Array.isArray)) {
+      return res.status(400).json({ error: 'Specify each recipe filter only once' });
     }
-
-    // Convert Firestore timestamps
-    recipes = recipes.map(r => ({
-      ...r,
-      createdAt: r.createdAt?.toDate?.()?.toISOString() || null,
-      updatedAt: r.updatedAt?.toDate?.()?.toISOString() || null,
-    }));
-
+    // Filters apply to the most-shared recipes within the requested limit.
+    const approved = await firestore.getApprovedRecipes(queryLimit(limit, 200));
+    const recipes = filterRecipes(approved, { tag, source, search }).map(serializeRecipe);
     res.json({ recipes, total: recipes.length });
   } catch (err) {
     console.error('Recipes API error:', err);
@@ -87,22 +71,13 @@ app.use('/api', apiAuth);
 app.get('/api/issues', async (req, res) => {
   try {
     const { status, priority, category, limit: limitParam } = req.query;
-    const safeLimit = Math.min(Math.max(parseInt(limitParam) || 100, 1), 500);
-    let issues = await firestore.getAllIssues(safeLimit);
+    let issues = await firestore.getAllIssues(queryLimit(limitParam, 100));
 
     if (status) issues = issues.filter(i => i.status === status);
     if (priority) issues = issues.filter(i => i.priority === priority);
     if (category) issues = issues.filter(i => i.category === category);
 
-    // Convert Firestore timestamps to ISO strings
-    issues = issues.map(i => ({
-      ...i,
-      createdAt: i.createdAt?.toDate?.()?.toISOString() || null,
-      closedAt: i.closedAt?.toDate?.()?.toISOString() || null,
-      updatedAt: i.updatedAt?.toDate?.()?.toISOString() || null,
-    }));
-
-    res.json({ issues, total: issues.length });
+    res.json({ issues: issues.map(serializeIssue), total: issues.length });
   } catch (err) {
     console.error('Dashboard API error:', err);
     res.status(500).json({ error: 'Failed to fetch issues' });
@@ -130,16 +105,13 @@ app.get('/api/issues/:id', async (req, res) => {
     const issue = await firestore.getIssueById(id);
     if (!issue) return res.status(404).json({ error: 'Issue not found' });
 
-    res.json({
-      ...issue,
-      createdAt: issue.createdAt?.toDate?.()?.toISOString() || null,
-      closedAt: issue.closedAt?.toDate?.()?.toISOString() || null,
-      updatedAt: issue.updatedAt?.toDate?.()?.toISOString() || null,
-    });
+    res.json(serializeIssue(issue));
   } catch (err) {
     res.status(500).json({ error: 'Failed to fetch issue' });
   }
 });
+
+app.use('/api', (req, res) => res.status(404).json({ error: 'Unknown API route' }));
 
 // Catch-all: serve frontend for SPA routing
 app.use((req, res) => {

@@ -78,7 +78,7 @@ function createPoller({ client, fetcher, store, config, logger = console }) {
 
     for (const t of d.componentTransitions) {
       try {
-        await channel.send({ embeds: [buildTransitionEmbed(t, pageUrl)] });
+        await channel.send({ embeds: [buildTransitionEmbed(t)] });
       } catch (err) {
         logger.warn(`[status] transition send failed: ${err?.message}`);
       }

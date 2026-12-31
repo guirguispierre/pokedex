@@ -1,9 +1,5 @@
 const { SlashCommandBuilder, EmbedBuilder, PermissionFlagsBits } = require('discord.js');
-const admin = require('firebase-admin');
-
-function getDb() {
-  return admin.firestore();
-}
+const { logAppliedAction, reasonField, notifyUser } = require('../services/moderation');
 
 const commandData = new SlashCommandBuilder()
   .setName('kick')
@@ -26,17 +22,7 @@ async function execute(interaction) {
     return interaction.editReply('I cannot kick this user. They may have higher permissions than me.');
   }
 
-  // Try to DM the user BEFORE kicking
-  try {
-    const dmEmbed = new EmbedBuilder()
-      .setTitle(`👢 You have been kicked from ${interaction.guild.name}`)
-      .setColor(0xe74c3c)
-      .addFields({ name: 'Reason', value: reason })
-      .setTimestamp();
-    await target.send({ embeds: [dmEmbed] });
-  } catch {
-    // Can't DM user
-  }
+  await notifyUser(target, `👢 You have been kicked from ${interaction.guild.name}`, 0xe74c3c, reasonField(reason));
 
   try {
     await member.kick(reason);
@@ -45,18 +31,7 @@ async function execute(interaction) {
     return interaction.editReply('Failed to kick this user. Please check bot permissions and try again.');
   }
 
-  // Log infraction
-  const db = getDb();
-  await db.collection('infractions').add({
-    type: 'kick',
-    userId: target.id,
-    username: target.username,
-    guildId: interaction.guild.id,
-    reason,
-    moderatorId: interaction.user.id,
-    moderatorName: interaction.user.username,
-    createdAt: admin.firestore.FieldValue.serverTimestamp(),
-  });
+  await logAppliedAction(interaction, { type: 'kick', target, reason });
 
   const embed = new EmbedBuilder()
     .setTitle('👢 User Kicked')
@@ -64,11 +39,11 @@ async function execute(interaction) {
     .addFields(
       { name: 'User', value: `${target.username} (${target.id})`, inline: true },
       { name: 'Moderator', value: `${interaction.user}`, inline: true },
-      { name: 'Reason', value: reason },
+      reasonField(reason),
     )
     .setTimestamp();
 
   await interaction.editReply({ embeds: [embed] });
 }
 
-module.exports = { data: commandData, execute };
+module.exports = { data: commandData, requiresFirebase: true, execute };

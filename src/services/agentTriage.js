@@ -1,5 +1,6 @@
 const { getConfig } = require('../config/config');
 const agentTools = require('./agentTools');
+const { parseJsonContent } = require('./openrouter');
 
 const VALID_PRIORITIES = ['critical', 'high', 'medium', 'low', 'unclassified'];
 const VALID_TARGETS = ['poke_product', 'pokedex_bot'];
@@ -53,23 +54,20 @@ Return ONLY valid JSON matching:
 }
 
 function parseClassification(content) {
-  let clean = (content || '').trim();
-  if (clean.startsWith('```')) {
-    clean = clean.replace(/^```(?:json)?\s*\n?/, '').replace(/\n?```\s*$/, '');
-  }
   let parsed;
-  try { parsed = JSON.parse(clean); } catch { return null; }
+  try { parsed = parseJsonContent(content); } catch { return null; }
   if (!parsed || typeof parsed !== 'object') return null;
   if (!VALID_PRIORITIES.includes(parsed.priority)) parsed.priority = 'unclassified';
   if (!VALID_TARGETS.includes(parsed.target)) parsed.target = 'poke_product';
   const validCategories = getConfig('categories') || ['bug', 'feature_request', 'ux_issue', 'performance', 'security', 'suggestion', 'other'];
   if (!validCategories.includes(parsed.category)) parsed.category = 'other';
-  if (typeof parsed.summary !== 'string') return null;
+  if (typeof parsed.summary !== 'string' || !parsed.summary.trim()) return null;
   parsed.reasoning = typeof parsed.reasoning === 'string' ? parsed.reasoning : '';
   parsed.follow_up = typeof parsed.follow_up === 'string' ? parsed.follow_up : null;
-  parsed.evidence = parsed.evidence && typeof parsed.evidence === 'object' ? parsed.evidence : {};
+  if (!parsed.evidence || typeof parsed.evidence !== 'object' || Array.isArray(parsed.evidence)) parsed.evidence = {};
   parsed.evidence.screenshot_text = parsed.evidence.screenshot_text || null;
-  parsed.evidence.related_issues = Array.isArray(parsed.evidence.related_issues) ? parsed.evidence.related_issues : null;
+  parsed.evidence.related_issues = Array.isArray(parsed.evidence.related_issues)
+    ? parsed.evidence.related_issues.filter(id => typeof id === 'string' && id.trim()) : null;
   parsed.evidence.active_incident = parsed.evidence.active_incident || null;
   parsed.capability_gap = parsed.capability_gap && typeof parsed.capability_gap === 'object'
     ? { title: String(parsed.capability_gap.title || '').slice(0, 100), detail: String(parsed.capability_gap.detail || '').slice(0, 500) }
@@ -80,7 +78,7 @@ function parseClassification(content) {
   return parsed;
 }
 
-function fallbackClassification(text, reason) {
+function fallbackClassification(text, reason, meta = { toolCallsMade: 0, durationMs: 0 }) {
   return {
     priority: 'unclassified',
     category: 'other',
@@ -90,19 +88,14 @@ function fallbackClassification(text, reason) {
     follow_up: null,
     evidence: { screenshot_text: null, related_issues: null, active_incident: null },
     capability_gap: null,
-    agentMeta: { fallbackReason: reason, toolCallsMade: 0, durationMs: 0 },
+    agentMeta: { fallbackReason: reason, ...meta },
   };
 }
 
 async function triageIssue({ text, images = [], ctx, openrouter, parentMessage = null, triggerHint = null }) {
   const or = openrouter || require('./openrouter');
   const configuredMax = getConfig('agent_max_tool_calls');
-  // Budget semantics: this caps the number of *individual tool dispatches*
-  // across all iterations, not the number of agent loop rounds. A single
-  // model turn may emit N parallel tool_calls; each counts toward the budget.
-  // When toolCallsMade >= maxToolCalls, the next round is rejected with
-  // fallbackReason: 'budget_exhausted'.
-  const maxToolCalls = (typeof configuredMax === 'number' && configuredMax >= 0) ? configuredMax : 5;
+  const maxToolCalls = Number.isSafeInteger(configuredMax) && configuredMax >= 0 ? configuredMax : 5;
   const startedAt = Date.now();
 
   const triggerLine = triggerHint === 'mention' ? '(Trigger: mention. Set mentionType in your output.)\n\n' : '';
@@ -117,56 +110,46 @@ async function triageIssue({ text, images = [], ctx, openrouter, parentMessage =
   ];
 
   let toolCallsMade = 0;
-  let pendingImages = images.slice();
+  let pendingImages = images;
+  const metadata = () => ({ toolCallsMade, durationMs: Date.now() - startedAt, modelUsed: getConfig('model') });
 
-  // +1 because the final iteration is for the model's classification response
-  // after we've spent up to maxToolCalls on tool dispatch.
-  for (let i = 0; i < maxToolCalls + 1; i++) {
+  // Each pass either returns, retries once without images, or spends at least one tool call.
+  while (true) {
     let response;
     try {
-      response = await or.callWithTools({
-        messages,
-        tools: agentTools.TOOL_SCHEMAS,
-        images: pendingImages,
-      });
-      pendingImages = []; // Images already attached on first successful call; never re-attach.
+      response = await or.callWithTools({ messages, tools: agentTools.TOOL_SCHEMAS, images: pendingImages });
+      pendingImages = [];
     } catch (err) {
-      if (pendingImages.length > 0) {
-        // Vision may be the culprit — drop images and retry once. We accept the false
-        // positive that an unrelated 4xx/5xx wastes one retry; cost is negligible.
+      if (pendingImages.length) {
         pendingImages = [];
         continue;
       }
-      return { ...fallbackClassification(text, `openrouter_error: ${String(err.message).slice(0, 200)}`), agentMeta: { fallbackReason: `openrouter_error: ${String(err.message).slice(0, 200)}`, toolCallsMade, durationMs: Date.now() - startedAt, modelUsed: getConfig('model') } };
+      return fallbackClassification(text, `openrouter_error: ${String(err.message).slice(0, 200)}`, metadata());
     }
 
-    if (response.tool_calls && response.tool_calls.length > 0) {
-      if (toolCallsMade >= maxToolCalls) {
-        return { ...fallbackClassification(text, 'budget_exhausted'), agentMeta: { fallbackReason: 'budget_exhausted', toolCallsMade, durationMs: Date.now() - startedAt, modelUsed: getConfig('model') } };
-      }
-      // Push the assistant turn ONCE with all tool_calls intact.
-      messages.push({ role: 'assistant', content: response.content, tool_calls: response.tool_calls });
-      for (const call of response.tool_calls) {
-        let args = {};
-        try { args = JSON.parse(call.function?.arguments || '{}'); } catch { args = {}; }
-        const result = await agentTools.dispatch(call.function?.name, args, ctx);
-        messages.push({ role: 'tool', tool_call_id: call.id, content: JSON.stringify(result).slice(0, 6000) });
-        toolCallsMade++;
-      }
-      continue;
+    const calls = response.tool_calls;
+    if (!calls?.length) {
+      const classification = parseClassification(response.content);
+      if (!classification) return fallbackClassification(text, 'invalid_json', metadata());
+      return { ...classification, agentMeta: metadata() };
     }
 
-    const classification = parseClassification(response.content);
-    if (!classification) {
-      return { ...fallbackClassification(text, 'invalid_json'), agentMeta: { fallbackReason: 'invalid_json', toolCallsMade, durationMs: Date.now() - startedAt, modelUsed: getConfig('model') } };
+    // A parallel tool batch needs a response for every requested call. Reject it as a unit.
+    if (toolCallsMade + calls.length > maxToolCalls) {
+      return fallbackClassification(text, 'budget_exhausted', metadata());
     }
-    return {
-      ...classification,
-      agentMeta: { toolCallsMade, durationMs: Date.now() - startedAt, modelUsed: getConfig('model') },
-    };
+    if (calls.some(call => !call?.id || !call.function?.name)) {
+      return fallbackClassification(text, 'invalid_tool_call', metadata());
+    }
+    messages.push({ role: 'assistant', content: response.content, tool_calls: calls });
+    for (const call of calls) {
+      let args;
+      try { args = JSON.parse(call.function?.arguments || '{}'); } catch { args = {}; }
+      const result = await agentTools.dispatch(call.function?.name, args, ctx);
+      messages.push({ role: 'tool', tool_call_id: call.id, content: JSON.stringify(result).slice(0, 6000) });
+      toolCallsMade++;
+    }
   }
-
-  return { ...fallbackClassification(text, 'budget_exhausted'), agentMeta: { fallbackReason: 'budget_exhausted', toolCallsMade, durationMs: Date.now() - startedAt, modelUsed: getConfig('model') } };
 }
 
 module.exports = { triageIssue, parseClassification, fallbackClassification };

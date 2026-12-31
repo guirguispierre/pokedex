@@ -2,6 +2,7 @@
 
 const { describe, test } = require('node:test');
 const assert = require('node:assert/strict');
+const { setImmediate: nextTick } = require('node:timers/promises');
 const { backfillMissingIssueNumbers } = require('../src/services/issueNumberBackfill');
 
 function makeApi({ docs, startCounter = 0, throwOn = {} } = {}) {
@@ -149,7 +150,7 @@ describe('backfillMissingIssueNumbers — failure paths', () => {
       async allocateIssueNumber() {
         inFlight.current += 1;
         inFlight.max = Math.max(inFlight.max, inFlight.current);
-        await new Promise(r => setImmediate(r));
+        await nextTick();
         counter += 1;
         inFlight.current -= 1;
         return counter;

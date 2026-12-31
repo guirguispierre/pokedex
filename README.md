@@ -2,7 +2,7 @@
 
 A multipurpose Discord bot built around AI-powered issue triage, with moderation, leveling, and community features layered on top. Users report problems via `@mention`, emoji reactions, or forum posts; Pokedex classifies, deduplicates, and routes them to a triage channel so engineers see a clean, prioritized feed instead of scattered messages.
 
-Built with discord.js 14, Express 5, Firebase/Firestore, and [OpenRouter](https://openrouter.ai) for AI classification. CommonJS, Node.js 20.
+Built with discord.js 14, Express 5, Firebase/Firestore, and [OpenRouter](https://openrouter.ai) for AI classification. CommonJS, Node.js 22.
 
 For config-var-only worker hosting, see [Heroku worker setup](docs/heroku.md).
 
@@ -13,11 +13,11 @@ For config-var-only worker hosting, see [Heroku worker setup](docs/heroku.md).
 - **AI classification** — Priority (critical/high/medium/low) and category (bug/feature request/performance/security/etc.) via OpenRouter
 - **Duplicate detection** — Jaccard similarity against recent issues before creating a new one
 - **Thread context** — Follow-up messages in tracked threads append to the originating issue
-- **Sequential queue** — Max 50 concurrent, processed one at a time to respect API limits
+- **Sequential queue** — Processes one report at a time, with room for 50 waiting reports
 - **Triage embeds** — Color-coded by priority, posted to a dedicated channel
 - **Scheduled digests** — Optional daily/weekly summaries grouped by priority
 - **Issue management** — `/issue` to list, view, close, reopen, assign, note, or merge; `/merge` preserves full context across merged issues
-- **Feedback triage** — Convert forum feedback posts into issues with `/feedbacktriage`
+- **Feedback triage** — Convert forum feedback posts into issues with `/feedback-triage`
 
 ### Moderation
 - **AutoMod** — Spam (rate/duplicate/mention), raid (join velocity), and content filters (caps, invites, blocklist) with escalating timeouts
@@ -51,7 +51,7 @@ For config-var-only worker hosting, see [Heroku worker setup](docs/heroku.md).
 
 ### Prerequisites
 
-- Node.js 20
+- Node.js 22
 - A [Discord bot application](https://discord.com/developers/applications)
 - A [Firebase project](https://console.firebase.google.com) with Firestore enabled
 - An [OpenRouter API key](https://openrouter.ai/keys)
@@ -61,7 +61,7 @@ For config-var-only worker hosting, see [Heroku worker setup](docs/heroku.md).
 ```bash
 git clone https://github.com/guirguispierre/pokedex.git
 cd pokedex
-npm install
+npm ci
 ```
 
 ### 2. Configure environment
@@ -107,7 +107,7 @@ Create `#eng-triage` (or set a different name via `/config set triage_channel <n
 
 ```bash
 npm start        # start the bot
-npm test         # run the vitest suite
+npm test         # run the Node.js test suite
 ```
 
 ## Commands
@@ -116,7 +116,7 @@ Use `/help` in Discord for the live, grouped list. A summary:
 
 | Category | Commands |
 |----------|----------|
-| Issues | `/issue`, `/merge`, `/pokedexbug`, `/feedback`, `/feedbacktriage`, `/leaderboard` |
+| Issues | `/issue`, `/merge`, `/pokedexbug`, `/feedback`, `/feedback-triage`, `/leaderboard` |
 | Moderation | `/automod`, `/ban`, `/kick`, `/mute`, `/unmute`, `/warn`, `/purge`, `/lock`, `/unlock`, `/slowmode`, `/deletethread` |
 | Community | `/level`, `/graveyard`, `/afk`, `/giveaway`, `/raffle`, `/poll`, `/reactionrole`, `/starboard`, `/suggest` |
 | Content | `/recipes` |
@@ -151,24 +151,20 @@ The system prompt in `src/services/openrouter.js` (`buildSystemPrompt`) contains
 
 ### Issue pipeline
 
-```
-Trigger (mention / reaction / forum / command)
-  → queue.js          (sequential, max 50)
-  → openrouter.js     (AI classification)
-  → duplicates.js     (Jaccard similarity)
-  → firestore.js      (persist)
-  → triage.js         (embed to triage channel)
-```
+Mentions and reactions enter a sequential queue. Forum posts and `/pokedexbug` use the same classification helpers with their own Discord responses. The bot records new issues in Firestore and posts them to the configured triage channel. Follow-ups in tracked threads run before mention handling so the same message does not start a second report.
 
-`src/services/pipeline.js` orchestrates this flow. `messageCreate` processing order is: AutoMod → AFK → XP → thread handler → mention handler.
+### Adding a command
+
+Export `data` and `execute` from a file under `src/commands/`. The loader registers the command by `data.name`. Export `autocomplete` when needed. Set `requiresFirebase` or `requiresOpenRouter` to `true` for a command that always needs that service, or list the subcommands that need it. For example, `/issue` uses `requiresOpenRouter: ['recover']` so listing issues works without a model key.
 
 ### Project structure
 
 ```
 src/
-  index.js                Entry point, event listeners, button interactions
+  index.js                Entry point and Discord event listeners
+  interactions.js         Command, autocomplete and button routing
   config/config.js        Two-layer config (file + Firestore)
-  commands/               One file per slash command
+  commands/               Slash commands and message context menus
   triggers/
     mention.js            @mention handler
     reaction.js           🐛 / 💡 reaction handler
@@ -176,7 +172,9 @@ src/
     thread.js             Tracked-thread context appender
     autoscrape.js         Recipe auto-ingest from #show-and-tell
   services/
-    pipeline.js           Orchestrates classify → dedupe → store → post
+    pipeline.js           Handles mentions, reactions and duplicate overrides
+    issueIntake.js        Shared classification and duplicate detection
+    triageActions.js      Issue and feedback button handlers
     queue.js              Rate-limited sequential queue
     openrouter.js         AI classification via OpenRouter
     duplicates.js         Jaccard similarity duplicate detection
@@ -184,8 +182,7 @@ src/
     triage.js             Embed building and scheduled digests
     automod.js            Spam / raid / content moderation
     contextEvaluator.js   Context-quality scoring for issues
-    pending.js            Pending-issue polling
-    mcpApproval.js        MCP approval workflow
+    mcpApproval.js        Webhook-driven MCP approval workflow
   dashboard/
     server.js             Express REST API
     public/               Static frontend (index.html, recipes.html)

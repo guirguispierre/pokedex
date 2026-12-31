@@ -2,10 +2,8 @@
  * Duplicate issue detection — Jaccard (fast) + AI-powered (accurate).
  */
 
-const { getConfig } = require('../config/config');
+const { requestJsonContent, parseJsonContent } = require('./openrouter');
 const { hasOpenRouterConfig } = require('../config/featureGates');
-
-const OPENROUTER_URL = 'https://openrouter.ai/api/v1/chat/completions';
 
 function tokenize(text) {
   return text
@@ -25,7 +23,7 @@ function jaccardSimilarity(a, b) {
     if (setB.has(word)) intersection++;
   }
 
-  const union = new Set([...setA, ...setB]).size;
+  const union = setA.size + setB.size - intersection;
   return intersection / union;
 }
 
@@ -54,6 +52,13 @@ function findDuplicate(newSummary, newText, existingIssues, threshold = 0.4) {
   return null;
 }
 
+function formatIssues(issues) {
+  return issues.map((issue, i) => {
+    const reporters = (issue.reporterIds || []).length || 1;
+    return `[${i + 1}] ID: ${issue.id} | Category: ${issue.category || 'other'} | Priority: ${issue.priority || 'medium'} | Reporters: ${reporters}\nSummary: ${issue.summary || 'No summary'}`;
+  }).join('\n\n');
+}
+
 /**
  * AI-powered duplicate detection via OpenRouter.
  * Sends the new issue summary + category against a list of existing open issues
@@ -69,13 +74,8 @@ async function findDuplicateAI(newSummary, newCategory, existingIssues, confiden
   if (!existingIssues || existingIssues.length === 0) return null;
   if (!hasOpenRouterConfig()) return null;
 
-  const model = getConfig('model');
-
-  // Build the existing issues list for the prompt (cap at 50 to avoid token limits)
-  const issueList = existingIssues.slice(0, 50).map((issue, i) => {
-    const reporters = (issue.reporterIds || []).length || 1;
-    return `[${i + 1}] ID: ${issue.id} | Category: ${issue.category || 'other'} | Priority: ${issue.priority || 'medium'} | Reporters: ${reporters}\nSummary: ${issue.summary || 'No summary'}`;
-  }).join('\n\n');
+  const candidates = existingIssues.slice(0, 50);
+  const issueList = formatIssues(candidates);
 
   const systemPrompt = `You are a duplicate issue detector for poke.com's issue tracker. Your job is to determine if a NEW issue is a duplicate of any EXISTING issue.
 
@@ -103,49 +103,18 @@ If NOT a duplicate, return:
 Return ONLY valid JSON.`;
 
   try {
-    const response = await fetch(OPENROUTER_URL, {
-      method: 'POST',
-      headers: {
-        'Authorization': `Bearer ${process.env.OPENROUTER_API_KEY}`,
-        'Content-Type': 'application/json',
-        'HTTP-Referer': 'https://poke.com',
-        'X-Title': 'Pokedex Duplicate Detector',
-      },
-      body: JSON.stringify({
-        model,
-        messages: [
-          { role: 'system', content: systemPrompt },
-          { role: 'user', content: `Is this new issue a duplicate of any existing issue?\n\nNew issue summary: ${newSummary}\nCategory: ${newCategory}` },
-        ],
-        response_format: { type: 'json_object' },
-      }),
-    });
+    const content = await requestJsonContent(
+      'Pokedex Duplicate Detector', systemPrompt,
+      `Is this new issue a duplicate of any existing issue?\n\nNew issue summary: ${newSummary}\nCategory: ${newCategory}`,
+    );
+    const parsed = parseJsonContent(content);
+    if (parsed.isDuplicate !== true || !Number.isFinite(parsed.confidence)
+        || parsed.confidence < confidenceThreshold || parsed.confidence > 100
+        || !Number.isInteger(parsed.matchIndex)) return null;
 
-    if (!response.ok) {
-      console.error(`Duplicate AI API error: ${response.status}`);
-      return null;
-    }
-
-    const data = await response.json();
-    let content = data.choices?.[0]?.message?.content?.trim() ?? '';
-    if (content.startsWith('```')) {
-      content = content.replace(/^```(?:json)?\s*\n?/, '').replace(/\n?```\s*$/, '');
-    }
-
-    const parsed = JSON.parse(content);
-
-    if (parsed.isDuplicate && parsed.confidence >= confidenceThreshold && parsed.matchIndex >= 1) {
-      const matchedIssue = existingIssues[parsed.matchIndex - 1];
-      if (matchedIssue) {
-        return {
-          issue: matchedIssue,
-          score: parsed.confidence / 100,
-          reason: parsed.reason || 'AI-detected duplicate',
-        };
-      }
-    }
-
-    return null;
+    const issue = candidates[parsed.matchIndex - 1];
+    if (!issue) return null;
+    return { issue, score: parsed.confidence / 100, reason: parsed.reason || 'AI-detected duplicate' };
   } catch (err) {
     console.error('AI duplicate detection failed:', err.message);
     return null;
@@ -163,12 +132,8 @@ async function findDuplicateClustersAI(issues) {
   if (!issues || issues.length < 2) return [];
   if (!hasOpenRouterConfig()) return [];
 
-  const model = getConfig('model');
-
-  const issueList = issues.slice(0, 60).map((issue, i) => {
-    const reporters = (issue.reporterIds || []).length || 1;
-    return `[${i + 1}] ID: ${issue.id} | Category: ${issue.category || 'other'} | Priority: ${issue.priority || 'medium'} | Reporters: ${reporters}\nSummary: ${issue.summary || 'No summary'}`;
-  }).join('\n\n');
+  const candidates = issues.slice(0, 60);
+  const issueList = formatIssues(candidates);
 
   const systemPrompt = `You are a duplicate issue detector for poke.com's issue tracker. Analyze ALL of these issues and identify groups of duplicates — issues that describe the SAME specific problem or feature request.
 
@@ -195,55 +160,34 @@ Return ONLY valid JSON:
 If no duplicates are found, return: {"clusters": []}`;
 
   try {
-    const response = await fetch(OPENROUTER_URL, {
-      method: 'POST',
-      headers: {
-        'Authorization': `Bearer ${process.env.OPENROUTER_API_KEY}`,
-        'Content-Type': 'application/json',
-        'HTTP-Referer': 'https://poke.com',
-        'X-Title': 'Pokedex Duplicate Cluster Detector',
-      },
-      body: JSON.stringify({
-        model,
-        messages: [
-          { role: 'system', content: systemPrompt },
-          { role: 'user', content: 'Find all duplicate clusters in the issues listed above.' },
-        ],
-        response_format: { type: 'json_object' },
-      }),
-    });
+    const content = await requestJsonContent(
+      'Pokedex Duplicate Cluster Detector', systemPrompt, 'Find all duplicate clusters in the issues listed above.',
+    );
+    const { clusters } = parseJsonContent(content);
+    if (!Array.isArray(clusters)) return [];
 
-    if (!response.ok) {
-      console.error(`Duplicate cluster AI API error: ${response.status}`);
-      return [];
-    }
+    // Never merge an issue outside the submitted list or into more than one group.
+    const assigned = new Set();
+    const result = [];
+    for (const group of clusters) {
+      if (!Number.isInteger(group?.canonicalIndex) || !Array.isArray(group.duplicateIndices)) continue;
+      const canonical = candidates[group.canonicalIndex - 1];
+      if (!canonical || assigned.has(canonical.id)) continue;
 
-    const data = await response.json();
-    let content = data.choices?.[0]?.message?.content?.trim() ?? '';
-    if (content.startsWith('```')) {
-      content = content.replace(/^```(?:json)?\s*\n?/, '').replace(/\n?```\s*$/, '');
-    }
-
-    const parsed = JSON.parse(content);
-    const clusters = [];
-
-    for (const cluster of (parsed.clusters || [])) {
-      const canonicalIdx = cluster.canonicalIndex - 1;
-      const dupeIndices = (cluster.duplicateIndices || []).map(i => i - 1);
-
-      if (canonicalIdx >= 0 && canonicalIdx < issues.length) {
-        const canonical = issues[canonicalIdx];
-        const duplicates = dupeIndices
-          .filter(i => i >= 0 && i < issues.length && i !== canonicalIdx)
-          .map(i => issues[i]);
-
-        if (duplicates.length > 0) {
-          clusters.push({ canonical, duplicates, reason: cluster.reason || 'AI-detected duplicates' });
-        }
+      const duplicates = [];
+      for (const index of group.duplicateIndices) {
+        if (!Number.isInteger(index)) continue;
+        const issue = candidates[index - 1];
+        if (!issue || issue.id === canonical.id || assigned.has(issue.id)) continue;
+        assigned.add(issue.id);
+        duplicates.push(issue);
+      }
+      if (duplicates.length) {
+        assigned.add(canonical.id);
+        result.push({ canonical, duplicates, reason: group.reason || 'AI-detected duplicates' });
       }
     }
-
-    return clusters;
+    return result;
   } catch (err) {
     console.error('AI duplicate cluster detection failed:', err.message);
     return [];

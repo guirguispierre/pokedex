@@ -6,9 +6,7 @@ const { fakeFirestore, fakeChannel, fakeGuild } = require('./helpers/mocks');
 test('normalizeKey maps variant titles to the same key', () => {
   const a = normalizeKey('Log query tool');
   const b = normalizeKey('log-query tool');
-  const c = normalizeKey('TOOLS for querying logs');
   assert.equal(a, b);
-  // c is a slightly different wording — may not match, but the two variants above MUST.
 });
 
 test('normalizeKey strips common stopwords', () => {

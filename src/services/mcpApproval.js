@@ -129,42 +129,43 @@ async function syncPendingWebhookMessage(message) {
 }
 
 async function decidePendingIssue(issueId, decision, user) {
-  const docRef = getDb().collection('issues').doc(issueId);
-  const existing = await docRef.get();
-  if (!existing.exists) {
-    return { ok: false, error: 'Issue not found.' };
-  }
+  const db = getDb();
+  const docRef = db.collection('issues').doc(issueId);
+  return db.runTransaction(async tx => {
+    const existing = await tx.get(docRef);
+    if (!existing.exists) {
+      return { ok: false, error: 'Issue not found.' };
+    }
 
-  const issue = existing.data();
-  if (issue.source !== 'mcp') {
-    return { ok: false, error: 'This approval flow only supports MCP issues.' };
-  }
+    const issue = existing.data();
+    if (issue.source !== 'mcp') {
+      return { ok: false, error: 'This approval flow only supports MCP issues.' };
+    }
 
-  if (issue.status !== 'pending') {
-    return { ok: false, error: `Issue is already ${issue.status || 'processed'}.` };
-  }
+    if (issue.status !== 'pending') {
+      return { ok: false, error: `Issue is already ${issue.status || 'processed'}.` };
+    }
 
-  const timestamp = admin.firestore.FieldValue.serverTimestamp();
-  const update = decision === 'approve'
-    ? {
-        status: 'open',
-        approvedBy: user.id,
-        approvedAt: timestamp,
-        pendingDecision: 'approved',
-        pendingResolvedAt: timestamp,
-      }
-    : {
-        status: 'declined',
-        declinedBy: user.id,
-        declinedAt: timestamp,
-        pendingDecision: 'declined',
-        pendingResolvedAt: timestamp,
-      };
+    const timestamp = admin.firestore.FieldValue.serverTimestamp();
+    const update = decision === 'approve'
+      ? {
+          status: 'open',
+          approvedBy: user.id,
+          approvedAt: timestamp,
+          pendingDecision: 'approved',
+          pendingResolvedAt: timestamp,
+        }
+      : {
+          status: 'declined',
+          declinedBy: user.id,
+          declinedAt: timestamp,
+          pendingDecision: 'declined',
+          pendingResolvedAt: timestamp,
+        };
 
-  await docRef.update(update);
-
-  const updated = await docRef.get();
-  return { ok: true, issue: updated.data() };
+    tx.update(docRef, update);
+    return { ok: true, issue: { ...issue, ...update } };
+  });
 }
 
 async function fetchMessageById(channel, messageId) {
@@ -202,44 +203,19 @@ function buildApprovedTriagePayload(issue, issueId, username) {
   };
 }
 
-async function postApprovedIssueToTriage(guild, issue, issueId, username) {
-  const triageChannel = findTriageChannel(guild);
-  if (!triageChannel) {
-    return { ok: false, error: 'Triage channel not found. Approval was not completed.' };
-  }
-
-  const message = await triageChannel.send(buildApprovedTriagePayload(issue, issueId, username));
-
-  await firestore.updateIssueTriageMessageId(issueId, message.id);
-  await firestore.updateIssueTriageChannelId(issueId, triageChannel.id);
-  return { ok: true, triageChannel };
-}
-
 async function processPendingDecision({ guild, channel, issueId, decision, user }) {
-  const pending = await fetchIssueById(issueId);
-  if (!pending) {
-    return { ok: false, error: 'Issue not found.' };
-  }
-
-  if (decision === 'approve' && !guild) {
-    return { ok: false, error: 'Guild context is required to approve this issue.' };
-  }
-
-  if (decision === 'approve') {
-    const triageChannel = findTriageChannel(guild);
-    if (!triageChannel) {
-      return { ok: false, error: 'Triage channel not found. Approval was not completed.' };
-    }
+  const approving = decision === 'approve';
+  const triageChannel = approving && findTriageChannel(guild);
+  if (approving && !triageChannel) {
+    return { ok: false, error: 'Triage channel not found. Approval was not completed.' };
   }
 
   const result = await decidePendingIssue(issueId, decision, user);
   if (!result.ok) return result;
-
-  if (decision === 'approve') {
-    const triageResult = await postApprovedIssueToTriage(guild, result.issue, issueId, user.username);
-    if (!triageResult.ok) {
-      return triageResult;
-    }
+  if (approving) {
+    const payload = buildApprovedTriagePayload(result.issue, issueId, user.username);
+    const message = await triageChannel.send(payload);
+    await firestore.updateIssueFields(issueId, { triageMessageId: message.id, triageChannelId: triageChannel.id });
   }
 
   await deletePendingMessages(channel, result.issue);

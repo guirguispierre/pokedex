@@ -30,3 +30,11 @@ describe('buildFilePlan', () => {
     assert.match(plan.receipt, /#10 and #11/);
   });
 });
+
+test('a failed filing write never sends a successful receipt', async t => {
+  const { fileIssue } = require('../src/services/contextEvaluator');
+  const send = t.mock.fn(async () => {});
+  const firestore = { updateIssueFields: async () => { throw new Error('write failed'); } };
+  await assert.rejects(fileIssue({}, { number: 5 }, 'id', {}, { firestore, thread: { send } }), /write failed/);
+  assert.equal(send.mock.callCount(), 0);
+});

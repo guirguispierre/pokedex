@@ -69,7 +69,7 @@ function installFakeFirestore({ configData = undefined, configThrows = false, ha
           // filtered the same way Firestore would filter it.
           const docs = hashDocs
             .filter(d => op === '>' ? d[field] > value : true)
-            .map(d => ({ id: d.id, data: () => { const { id, ...rest } = d; return rest; } }));
+            .map(({ id, ...data }) => ({ id, data: () => data }));
           return { docs };
         },
       };

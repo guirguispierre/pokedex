@@ -72,4 +72,4 @@ async function execute(interaction) {
   }
 }
 
-module.exports = { data: commandData, execute };
+module.exports = { data: commandData, requiresFirebase: true, execute };

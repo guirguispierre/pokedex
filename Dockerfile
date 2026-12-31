@@ -1,6 +1,6 @@
-FROM node:20-slim
+FROM node:22-slim
 WORKDIR /app
 COPY package*.json ./
-RUN npm ci --only=production
+RUN npm ci --omit=dev
 COPY . .
 CMD ["node", "src/index.js"]

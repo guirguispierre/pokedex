@@ -1,19 +1,5 @@
 const { jaccardSimilarity } = require('../duplicates');
-
-function normalizeCreatedAt(value) {
-  if (!value) return null;
-  // Firestore Timestamp has a toDate() method.
-  if (typeof value.toDate === 'function') {
-    try { return value.toDate().toISOString(); } catch { return null; }
-  }
-  // Already a Date.
-  if (value instanceof Date) return value.toISOString();
-  // Already a string (likely ISO) — pass through.
-  if (typeof value === 'string') return value;
-  // Numeric epoch.
-  if (typeof value === 'number') return new Date(value).toISOString();
-  return null;
-}
+const { toIsoString } = require('../../utils/timestamps');
 
 async function searchIssues(args, ctx) {
   const query = String(args?.query || '').trim();
@@ -38,7 +24,7 @@ async function searchIssues(args, ctx) {
       status: issue.status || 'open',
       priority: issue.priority || 'unknown',
       category: issue.category || 'other',
-      createdAt: normalizeCreatedAt(issue.createdAt),
+      createdAt: toIsoString(issue.createdAt),
       similarity: Math.round(similarity * 100) / 100,
     };
   });

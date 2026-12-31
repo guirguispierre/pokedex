@@ -11,53 +11,52 @@ const PRIORITY_COLORS = {
   unclassified: 0x808080,
 };
 
+function priorityColor(priority) {
+  return PRIORITY_COLORS[priority] ?? PRIORITY_COLORS.unclassified;
+}
+
 function isTriageEnabled() {
   return process.env.POKEDEX_DISABLE_TRIAGE !== 'true' && getConfig('triage_enabled') !== false;
 }
 
-function buildTriageButtons(issueId) {
-  const row1 = new ActionRowBuilder().addComponents(
-    new ButtonBuilder()
-      .setCustomId(`triage_ack_${issueId}`)
-      .setLabel('Acknowledged')
-      .setEmoji('👀')
-      .setStyle(ButtonStyle.Primary),
-    new ButtonBuilder()
-      .setCustomId(`triage_fix_${issueId}`)
-      .setLabel('Fixed')
-      .setEmoji('✅')
-      .setStyle(ButtonStyle.Success),
-    new ButtonBuilder()
-      .setCustomId(`triage_wontfix_${issueId}`)
-      .setLabel("Won't Fix")
-      .setEmoji('🚫')
-      .setStyle(ButtonStyle.Secondary),
-    new ButtonBuilder()
-      .setCustomId(`triage_escalate_${issueId}`)
-      .setLabel('Escalate')
-      .setEmoji('🔺')
-      .setStyle(ButtonStyle.Danger),
-  );
-  const row2 = new ActionRowBuilder().addComponents(
-    new ButtonBuilder()
-      .setCustomId(`triage_delete_${issueId}`)
-      .setLabel('Delete')
-      .setEmoji('🗑️')
-      .setStyle(ButtonStyle.Danger),
-    new ButtonBuilder()
-      .setCustomId(`triage_gather_${issueId}`)
-      .setLabel('Gather Context')
-      .setEmoji('💬')
-      .setStyle(ButtonStyle.Secondary),
-  );
-  return [row1, row2];
+const BUTTONS = {
+  ack: { label: 'Acknowledged', emoji: '👀', style: ButtonStyle.Primary },
+  fix: { label: 'Fixed', emoji: '✅', style: ButtonStyle.Success },
+  wontfix: { label: "Won't Fix", emoji: '🚫', style: ButtonStyle.Secondary },
+  escalate: { label: 'Escalate', emoji: '🔺', style: ButtonStyle.Danger },
+  delete: { label: 'Delete', emoji: '🗑️', style: ButtonStyle.Danger },
+  gather: { label: 'Gather Context', emoji: '💬', style: ButtonStyle.Secondary },
+};
+const STATUS_ACTIONS = ['ack', 'fix', 'wontfix', 'escalate'];
+
+function buttonRow(prefix, id, actions) {
+  const buttons = actions.map(action => {
+    const { label, emoji, style } = BUTTONS[action];
+    return new ButtonBuilder()
+      .setCustomId(`${prefix}_${action}_${id}`)
+      .setLabel(label)
+      .setEmoji(emoji)
+      .setStyle(style);
+  });
+  return new ActionRowBuilder().addComponents(buttons);
 }
 
-function buildIssueEmbed(issue, issueId) {
+function buildTriageButtons(issueId) {
+  return [
+    buttonRow('triage', issueId, STATUS_ACTIONS),
+    buttonRow('triage', issueId, ['delete', 'gather']),
+  ];
+}
+
+function buildFeedbackThemeButtons(issueId, themeIndex) {
+  return buttonRow(issueId ? 'triage' : 'fb', issueId || themeIndex, [...STATUS_ACTIONS, 'delete']);
+}
+
+function buildIssueEmbed(issue, issueId, { usedFallback = false } = {}) {
   const isSelf = issue?.target === 'pokedex_bot';
   const priority = issue.priority || 'unclassified';
-  const color = isSelf ? 0x8b5cf6 : (PRIORITY_COLORS[priority] ?? 0x808080);
-  const selfPrefix = isSelf ? '[Pokedex self] ' : '';
+  const color = isSelf ? 0x8b5cf6 : priorityColor(priority);
+  const selfPrefix = isSelf ? (usedFallback ? '[Pokedex self → fallback] ' : '[Pokedex self] ') : '';
   // isFinite excludes NaN/Infinity/string — only real ticket numbers get the prefix.
   const hasNumber = Number.isFinite(issue.number);
   const numberPrefix = hasNumber ? `#${issue.number} — ` : '';
@@ -72,13 +71,13 @@ function buildIssueEmbed(issue, issueId) {
     : null;
 
   const embed = new EmbedBuilder()
-    .setTitle(`${numberPrefix}${selfPrefix}${issue.summary || '(no summary)'}`)
+    .setTitle(`${numberPrefix}${selfPrefix}${issue.summary || '(no summary)'}`.slice(0, 256))
     .setColor(color)
     .addFields(
       { name: 'Priority', value: priority, inline: true },
       { name: 'Category', value: issue.category?.replace(/_/g, ' ') || 'other', inline: true },
       { name: 'Reporter', value: issue.reporterName || 'unknown', inline: true },
-      { name: 'Reasoning', value: issue.reasoning || '(no reasoning provided)' },
+      { name: 'Reasoning', value: (issue.reasoning || '(no reasoning provided)').slice(0, 1024) },
     )
     .setFooter({ text: hasNumber ? `Ticket #${issue.number} | Issue ID: ${issueId}` : `Issue ID: ${issueId}` })
     .setTimestamp();
@@ -106,12 +105,12 @@ function buildIssueEmbed(issue, issueId) {
       const size = a.size ? ` (${Math.round(a.size / 1024)}KB)` : '';
       return `${icon} [${a.name}](${a.url})${size}`;
     });
-    embed.addFields({ name: 'Attachments', value: attLinks.join('\n') });
+    embed.addFields({ name: 'Attachments', value: attLinks.join('\n').slice(0, 1024) });
   }
 
   if (issue.contextComplete === true) {
     embed.addFields({ name: '✅ Context Complete', value: 'Enough info for a developer to investigate' });
-  } else if (issue.source === 'forum' && issue.contextComplete !== true) {
+  } else if (issue.source === 'forum') {
     embed.addFields({ name: '⏳ Gathering Context', value: 'Pokedex is talking to the reporter' });
   }
 
@@ -141,7 +140,6 @@ function findTriageChannel(guild, target = 'poke_product') {
   if (target === 'pokedex_bot') {
     const selfChan = guild?.channels?.cache?.find?.(c => c.name === selfName && c.isTextBased?.());
     if (selfChan) return selfChan;
-    // Fallback to eng-triage; caller should prepend [Pokedex self → fallback] in the embed title.
   }
   return guild?.channels?.cache?.find?.(c => c.name === engName && c.isTextBased?.()) || null;
 }
@@ -163,12 +161,7 @@ async function postIssueEmbed(guild, issue, issueId) {
   // Detect if we fell back from the pokedex-self channel to eng-triage.
   const usedFallback = target === 'pokedex_bot' && channel.name !== selfName;
 
-  // Build embed; if fallback occurred, patch the title prefix.
-  const embed = buildIssueEmbed(issue, issueId);
-  if (usedFallback) {
-    const currentTitle = embed.data?.title || '';
-    embed.setTitle(currentTitle.replace(/^\[Pokedex self\] /, '[Pokedex self → fallback] '));
-  }
+  const embed = buildIssueEmbed(issue, issueId, { usedFallback });
 
   // Build owner mention for high/critical pokedex_bot issues.
   const ownerId = getOwnerId();
@@ -184,8 +177,12 @@ async function postIssueEmbed(guild, issue, issueId) {
     allowedMentions: ownerId ? { users: [ownerId] } : undefined,
   });
 
-  // Store channel ID alongside message ID so MCP servers can post updates via REST API
-  await firestore.updateIssueTriageChannelId(issueId, channel.id);
+  // A failed metadata write must not cause callers to send the same embed twice.
+  try {
+    await firestore.updateIssueFields(issueId, { triageMessageId: msg.id, triageChannelId: channel.id });
+  } catch (err) {
+    console.error(`Issue ${issueId} posted to ${channel.id}/${msg.id}, but saving its location failed:`, err.message);
+  }
 
   return msg.id;
 }
@@ -253,4 +250,7 @@ function startDigestScheduler(guild) {
   }, { timezone: 'UTC' });
 }
 
-module.exports = { postIssueEmbed, startDigestScheduler, findTriageChannel, buildIssueEmbed, buildTriageButtons, isTriageEnabled };
+module.exports = {
+  priorityColor, postIssueEmbed, startDigestScheduler, findTriageChannel,
+  buildIssueEmbed, buildTriageButtons, buildFeedbackThemeButtons, isTriageEnabled,
+};

@@ -210,4 +210,4 @@ async function handleDisable(interaction) {
   await interaction.editReply({ content: 'Status tracking disabled. Run `/status setup` to re-enable.' });
 }
 
-module.exports = { data: commandData, execute, handleIncidentButton };
+module.exports = { data: commandData, requiresFirebase: true, execute, handleIncidentButton };

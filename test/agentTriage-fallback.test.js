@@ -78,3 +78,26 @@ test('retries without images when first call with images fails', async () => {
   assert.equal(out.priority, 'low');
   assert.equal(out.agentMeta.fallbackReason, undefined, 'second call succeeded, no fallback flag');
 });
+
+test('rejects a parallel batch that would exceed the remaining tool budget', async t => {
+  const tools = require('../src/services/agentTools');
+  const dispatch = t.mock.method(tools, 'dispatch', async () => []);
+  const calls = count => ({
+    tool_calls: Array.from({ length: count }, (_, i) => ({ id: String(i), function: { name: 'search_issues' } })),
+  });
+  const out = await triageIssue({ text: 'x', openrouter: seq([calls(4), calls(2)]) });
+  assert.equal(out.agentMeta.fallbackReason, 'budget_exhausted');
+  assert.equal(out.agentMeta.toolCallsMade, 4);
+  assert.equal(dispatch.mock.callCount(), 4);
+});
+
+test('a failed image request leaves every tool call and the final classification available', async t => {
+  t.mock.method(require('../src/services/agentTools'), 'dispatch', async () => []);
+  const turn = { tool_calls: [{ id: 'one', function: { name: 'search_issues' } }] };
+  const out = await triageIssue({
+    text: 'x', images: ['https://example.com/image.png'],
+    openrouter: seq([new Error('vision'), ...Array(5).fill(turn), { content: '{"summary":"done"}' }]),
+  });
+  assert.equal(out.summary, 'done');
+  assert.equal(out.agentMeta.toolCallsMade, 5);
+});

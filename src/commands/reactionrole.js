@@ -6,6 +6,7 @@ function getDb() {
 }
 
 module.exports = {
+  requiresFirebase: true,
   data: new SlashCommandBuilder()
     .setName('reactionrole')
     .setDescription('Set up reaction role messages')
@@ -58,21 +59,21 @@ async function handleSetup(interaction) {
 
   try {
     for (const pair of rolePairs) {
-      const [emoji, roleMention] = pair.split(':').map(p => p.trim());
+      const separator = pair.lastIndexOf(':');
+      const emoji = pair.slice(0, separator).trim();
+      const roleMention = pair.slice(separator + 1).trim();
 
-      if (!emoji || !roleMention) {
+      if (separator < 1 || !emoji || !roleMention) {
         return interaction.editReply({
           content: `Invalid format: "${pair}". Use format "emoji:@role"`,
         });
       }
 
-      // Extract role from mention or name
       const roleId = roleMention.replace(/[<@&>]/g, '');
-      let role;
-
-      try {
-        role = await interaction.guild.roles.fetch(roleId);
-      } catch {
+      const role = /^\d+$/.test(roleId)
+        ? await interaction.guild.roles.fetch(roleId).catch(() => null)
+        : interaction.guild.roles.cache.find(r => r.name === roleId);
+      if (!role) {
         return interaction.editReply({
           content: `Role "${roleMention}" not found. Make sure it exists in this server.`,
         });
@@ -133,73 +134,22 @@ async function handleSetup(interaction) {
   }
 }
 
-async function handleReactionRoleAdd(reaction, user) {
-  // Ignore bots
-  if (user.bot) return;
+async function changeReactionRole(reaction, user, action) {
+  const { message, emoji } = reaction;
+  if (user.bot || !message.guild) return;
 
-  try {
-    const db = getDb();
-    const doc = await db.collection('reaction_roles').doc(reaction.message.id).get();
+  const doc = await getDb().collection('reaction_roles').doc(message.id).get();
+  const roleId = doc.data()?.roles?.[emoji.toString()];
+  if (!roleId) return;
 
-    if (!doc.exists) {
-      return; // Message not tracked
-    }
-
-    const data = doc.data();
-    const roleId = data.roles[reaction.emoji.toString()];
-
-    if (!roleId) {
-      return; // Emoji not mapped
-    }
-
-    const guild = reaction.message.guild;
-    const member = await guild.members.fetch(user.id);
-    const role = await guild.roles.fetch(roleId);
-
-    if (!role) {
-      console.warn(`Role ${roleId} not found for reaction role ${reaction.message.id}`);
-      return;
-    }
-
-    await member.roles.add(role);
-  } catch (error) {
-    console.error('Error handling reaction role add:', error);
+  const role = await message.guild.roles.fetch(roleId);
+  if (!role) {
+    console.warn(`Role ${roleId} not found for reaction role ${message.id}`);
+    return;
   }
+  const member = await message.guild.members.fetch(user.id);
+  await member.roles[action](role);
 }
 
-async function handleReactionRoleRemove(reaction, user) {
-  // Ignore bots
-  if (user.bot) return;
-
-  try {
-    const db = getDb();
-    const doc = await db.collection('reaction_roles').doc(reaction.message.id).get();
-
-    if (!doc.exists) {
-      return; // Message not tracked
-    }
-
-    const data = doc.data();
-    const roleId = data.roles[reaction.emoji.toString()];
-
-    if (!roleId) {
-      return; // Emoji not mapped
-    }
-
-    const guild = reaction.message.guild;
-    const member = await guild.members.fetch(user.id);
-    const role = await guild.roles.fetch(roleId);
-
-    if (!role) {
-      console.warn(`Role ${roleId} not found for reaction role ${reaction.message.id}`);
-      return;
-    }
-
-    await member.roles.remove(role);
-  } catch (error) {
-    console.error('Error handling reaction role remove:', error);
-  }
-}
-
-module.exports.handleReactionRoleAdd = handleReactionRoleAdd;
-module.exports.handleReactionRoleRemove = handleReactionRoleRemove;
+module.exports.handleReactionRoleAdd = (reaction, user) => changeReactionRole(reaction, user, 'add');
+module.exports.handleReactionRoleRemove = (reaction, user) => changeReactionRole(reaction, user, 'remove');

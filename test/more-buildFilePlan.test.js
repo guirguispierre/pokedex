@@ -107,17 +107,11 @@ describe('buildFilePlan — receipt fields', () => {
   });
 });
 
-describe('buildFilePlan — degenerate inputs', () => {
-  test('issue with no number → numbers filtered to []; receipt uses [primaryNumber] fallback', () => {
-    // Per impl: filter(n => typeof n === 'number'); if empty, buildReceipt uses [primaryNumber]
-    // which is undefined → "Filed as #undefined." Document this corner.
-    const plan = buildFilePlan({
-      issue: { id: 'p' }, // no number
-      evaluation: { distinctBugs: [], contextFields: {} },
-    });
-    assert.deepEqual(plan.numbers, []);
-    // The fallback path passes [primaryNumber=undefined] to numberList → "#undefined".
-    // This is the documented corner today; flagged so a future fix doesn't break silently.
-    assert.match(plan.receipt, /Filed as #/);
+test('unnumbered reports do not invent a ticket number in the receipt', () => {
+  const plan = buildFilePlan({
+    issue: { id: 'p' },
+    evaluation: { distinctBugs: [{ summary: 'first' }, { summary: 'second' }] },
   });
+  assert.deepEqual(plan.numbers, []);
+  assert.match(plan.receipt, /Filed as \(no number\)/);
 });

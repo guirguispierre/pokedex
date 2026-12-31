@@ -10,9 +10,10 @@ function normalizeAdditionalContextText(input) {
   return trimmed;
 }
 
-function buildTriageRefreshPayload(issue, issueId) {
+function buildTriageRefreshPayload(issue, issueId, { field, color } = {}) {
   const embed = buildIssueEmbed(issue, issueId);
-  embed.setTimestamp();
+  if (color != null) embed.setColor(color);
+  if (field) embed.addFields(field);
   return { embeds: [embed] };
 }
 
@@ -29,13 +30,13 @@ async function resolveTriageChannel(guild, issue) {
   return findTriageChannel(guild, issue.target);
 }
 
-async function refreshTriageEmbedForIssue(guild, issue, issueId) {
-  if (!issue.triageMessageId) return false;
+async function refreshTriageEmbedForIssue(guild, issue, issueId, options) {
+  if (!issue?.triageMessageId) return false;
   const channel = await resolveTriageChannel(guild, issue);
   if (!channel) return false;
   try {
     const msg = await channel.messages.fetch(issue.triageMessageId);
-    await msg.edit(buildTriageRefreshPayload(issue, issueId));
+    await msg.edit(buildTriageRefreshPayload(issue, issueId, options));
     return true;
   } catch {
     return false;

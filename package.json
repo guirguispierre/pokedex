@@ -1,17 +1,12 @@
 {
   "name": "pokediscordcustomdiscordbot",
   "version": "2.14.2",
-  "description": "",
-  "main": "index.js",
-  "directories": {
-    "doc": "docs"
-  },
+  "description": "Discord bot for issue triage, moderation and community features",
+  "main": "src/index.js",
   "scripts": {
     "start": "node src/index.js",
     "test": "node --test 'test/**/*.test.js'"
   },
-  "keywords": [],
-  "author": "",
   "license": "ISC",
   "type": "commonjs",
   "engines": {

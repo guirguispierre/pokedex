@@ -30,18 +30,17 @@ async function execute(interaction) {
     return interaction.editReply(`Failed to set slowmode: ${err.message}`);
   }
 
-  let description;
-  if (seconds === 0) {
-    description = `Slowmode disabled in ${channel}.`;
-  } else if (seconds < 60) {
-    description = `Slowmode set to **${seconds}s** in ${channel}.`;
-  } else if (seconds < 3600) {
-    description = `Slowmode set to **${Math.floor(seconds / 60)}m ${seconds % 60}s** in ${channel}.`;
-  } else {
-    const h = Math.floor(seconds / 3600);
-    const m = Math.floor((seconds % 3600) / 60);
-    description = `Slowmode set to **${h}h ${m}m** in ${channel}.`;
-  }
+  const hours = Math.floor(seconds / 3600);
+  const minutes = Math.floor(seconds / 60) % 60;
+  const remainder = seconds % 60;
+  const duration = [
+    hours && `${hours}h`,
+    minutes && `${minutes}m`,
+    remainder && `${remainder}s`,
+  ].filter(Boolean).join(' ');
+  const description = seconds === 0
+    ? `Slowmode disabled in ${channel}.`
+    : `Slowmode set to **${duration}** in ${channel}.`;
 
   const embed = new EmbedBuilder()
     .setTitle(seconds === 0 ? '🟢 Slowmode Disabled' : '🐌 Slowmode Set')
